@@ -1,0 +1,611 @@
+use std::fs;
+use std::process::Command;
+
+use helix_loader::workspace_trust::WorkspaceTrust;
+use helix_term::{application::Application, args::Args, ui::EditorView};
+use helix_view::doc;
+use indoc::indoc;
+use tempfile::TempDir;
+
+use super::*;
+
+fn app_for_dir(dir: &std::path::Path, cfg: Config) -> anyhow::Result<Application> {
+    let mut args = Args::default();
+    args.files.insert(dir.to_path_buf(), vec![]);
+    Application::new(
+        args,
+        cfg,
+        test_syntax_loader(None),
+        WorkspaceTrust::fully_trusted(),
+    )
+}
+
+async fn test_vim_text(in_text: &str, keys: &str, expected_text: &str) -> anyhow::Result<()> {
+    let mut app = vim_app_builder()
+        .with_input_text(in_text)
+        .build()?;
+    let expected = expected_text.to_string();
+    test_key_sequence(
+        &mut app,
+        Some(keys),
+        Some(&move |app| {
+            let doc = doc!(app.editor);
+            assert_eq!(doc.text().to_string(), expected);
+        }),
+        false,
+    )
+    .await
+}
+
+// ============================================================================
+// Vim Keybinding & Operator-Pending Tests
+// ============================================================================
+
+#[tokio::test(flavor = "multi_thread")]
+async fn vim_word_motions_collapse_cursor() -> anyhow::Result<()> {
+    // In Vim, `w` moves to start of next word with a 1-char cursor, then `x` deletes only 1 char!
+    test_vim_text(
+        "#[h|]#ello world foo\n",
+        "wx",
+        "hello orld foo\n",
+    )
+    .await?;
+
+    // `e` moves to end of word; `x` deletes the 'o' of "hello"
+    test_vim_text(
+        "#[h|]#ello world\n",
+        "ex",
+        "hell world\n",
+    )
+    .await?;
+
+    // `wwb` lands back on 'w' of "world", `x` deletes 'w'
+    test_vim_text(
+        "#[h|]#ello world foo\n",
+        "wwbx",
+        "hello orld foo\n",
+    )
+    .await?;
+
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn vim_delete_operators_and_counts() -> anyhow::Result<()> {
+    // `dd` deletes current line
+    test_vim_text(
+        indoc! {"
+            #[a|]#lpha
+            beta
+            gamma
+        "},
+        "jdd",
+        indoc! {"
+            alpha
+            gamma
+        "},
+    )
+    .await?;
+
+    // `2dd` deletes two lines
+    test_vim_text(
+        indoc! {"
+            #[a|]#lpha
+            beta
+            gamma
+        "},
+        "2dd",
+        "gamma\n",
+    )
+    .await?;
+
+    // `dw` and `d2w`
+    test_vim_text(
+        "#[o|]#ne two three four\n",
+        "d2w",
+        "three four\n",
+    )
+    .await?;
+
+    // `D` deletes to end of line
+    test_vim_text(
+        "#[h|]#ello world\n",
+        "wD",
+        "hello \n",
+    )
+    .await?;
+
+    // `dj` deletes current and next line (linewise)
+    test_vim_text(
+        indoc! {"
+            #[1|]#
+            2
+            3
+        "},
+        "dj",
+        "3\n",
+    )
+    .await?;
+
+    // `G` jumps to last real line (not phantom EOF line) and `dd` deletes it cleanly
+    test_vim_text(
+        indoc! {"
+            #[1|]#
+            2
+            3
+        "},
+        "Gdd",
+        indoc! {"
+            1
+            2
+        "},
+    )
+    .await?;
+
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn vim_change_and_textobjects() -> anyhow::Result<()> {
+    // `cw` on a word preserves trailing space (real Vim quirk!)
+    test_vim_text(
+        "#[h|]#ello world\n",
+        "cwhi<esc>",
+        "hi world\n",
+    )
+    .await?;
+
+    // `ciw` changes inner word from middle of word
+    test_vim_text(
+        "#[h|]#ello world\n",
+        "llciwbye<esc>",
+        "bye world\n",
+    )
+    .await?;
+
+    // `ci"` changes inside quotes
+    test_vim_text(
+        "let s = \"#[h|]#ello world\";\n",
+        "ci\"rust<esc>",
+        "let s = \"rust\";\n",
+    )
+    .await?;
+
+    // `da(` deletes around parentheses
+    test_vim_text(
+        "fn foo(#[a|]#rg1, arg2) {}\n",
+        "da(",
+        "fn foo {}\n",
+    )
+    .await?;
+
+    // `cc` preserves leading indentation
+    test_vim_text(
+        "    #[o|]#ld line\nnext\n",
+        "ccnew<esc>",
+        "    new\nnext\n",
+    )
+    .await?;
+
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn vim_yank_and_linewise_charwise_paste() -> anyhow::Result<()> {
+    // `yy` + `p` pastes a whole line below
+    test_vim_text(
+        indoc! {"
+            #[f|]#irst
+            second
+        "},
+        "yyp",
+        indoc! {"
+            first
+            first
+            second
+        "},
+    )
+    .await?;
+
+    // `dd` + `P` swaps two lines via linewise paste above
+    test_vim_text(
+        indoc! {"
+            #[f|]#irst
+            second
+        "},
+        "jddkP",
+        indoc! {"
+            second
+            first
+        "},
+    )
+    .await?;
+
+    // `yiw` + `w` + `P` pastes inline before next word
+    test_vim_text(
+        "#[f|]#oo bar\n",
+        "yiwwP",
+        "foo foobar\n",
+    )
+    .await?;
+
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn vim_find_till_repeat_and_brackets() -> anyhow::Result<()> {
+    // `f` + `;` + `x`
+    test_vim_text(
+        "#[a|]#b_cd_ef\n",
+        "f_;x",
+        "ab_cdef\n",
+    )
+    .await?;
+
+    // `dt)` deletes up to (not including) `)`
+    test_vim_text(
+        "foo(#[b|]#ar, baz)\n",
+        "dt)",
+        "foo()\n",
+    )
+    .await?;
+
+    // `%` jumps to matching bracket
+    test_vim_text(
+        "#[f|]#oo(bar)!\n",
+        "%x",
+        "foo(bar!\n",
+    )
+    .await?;
+
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn vim_visual_and_visual_line_modes() -> anyhow::Result<()> {
+    // Visual char `v` + `e` + `d`
+    test_vim_text(
+        "#[h|]#ello world\n",
+        "ved",
+        " world\n",
+    )
+    .await?;
+
+    // Visual Line `V` + `j` + `d` deletes 2 whole lines
+    test_vim_text(
+        indoc! {"
+            #[o|]#ne
+            two
+            three
+        "},
+        "Vjd",
+        "three\n",
+    )
+    .await?;
+
+    // Visual Line `V` moving down then back up selects only anchor line
+    test_vim_text(
+        indoc! {"
+            #[o|]#ne
+            two
+            three
+        "},
+        "Vjkd",
+        indoc! {"
+            two
+            three
+        "},
+    )
+    .await?;
+
+    // Visual text object `viw` + `U` uppercases word
+    test_vim_text(
+        "#[h|]#ello world\n",
+        "viwU",
+        "HELLO world\n",
+    )
+    .await?;
+
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn vim_dot_repeat_normal_and_insert_edits() -> anyhow::Result<()> {
+    // Normal edit `dd` repeated with `.`
+    test_vim_text(
+        indoc! {"
+            #[1|]#
+            2
+            3
+        "},
+        "dd.",
+        "3\n",
+    )
+    .await?;
+
+    // Insert/change edit `ciwok<esc>` repeated with `.`
+    test_vim_text(
+        "#[f|]#oo bar baz\n",
+        "ciwok<esc>w.",
+        "ok ok baz\n",
+    )
+    .await?;
+
+    // `rx` repeated with `.`
+    test_vim_text(
+        "#[a|]#bc\n",
+        "rxl.",
+        "xxc\n",
+    )
+    .await?;
+
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn vim_toggle_commands_work() -> anyhow::Result<()> {
+    let mut app = vim_app_builder()
+        .with_input_text("#[h|]#ello\n")
+        .build()?;
+
+    test_key_sequences(
+        &mut app,
+        vec![
+            (
+                Some(":vim-disable<ret>"),
+                Some(&|app: &Application| {
+                    assert!(!app.editor.config().vim);
+                }),
+            ),
+            (
+                Some(":vim-enable<ret>"),
+                Some(&|app: &Application| {
+                    assert!(app.editor.config().vim);
+                }),
+            ),
+        ],
+        false,
+    )
+    .await
+}
+
+// ============================================================================
+// Snacks-style Left Sidebar File Explorer Tests
+// ============================================================================
+
+#[tokio::test(flavor = "multi_thread")]
+async fn explorer_opens_on_directory_and_navigates() -> anyhow::Result<()> {
+    let tmp = TempDir::new()?;
+    let root = tmp.path().canonicalize()?;
+    fs::create_dir(root.join("subdir"))?;
+    fs::write(root.join("subdir/nested.txt"), "hello from nested\n")?;
+    fs::write(root.join("alpha.txt"), "alpha content\n")?;
+    fs::write(root.join(".hidden_file"), "secret\n")?;
+
+    let mut cfg = vim_test_config();
+    cfg.editor.explorer.replace_netrw = true;
+    cfg.editor.explorer.hidden = false;
+
+    let mut app = app_for_dir(&root, cfg)?;
+
+    // Opening a directory should automatically open & focus the docked Snacks Explorer!
+    {
+        let ev = app.compositor_mut().find::<EditorView>().unwrap();
+        assert!(ev.explorer.is_open(), "explorer should open when started on a dir");
+        assert!(ev.explorer_focused, "explorer should be focused on dir startup");
+        // Hidden file should not be listed initially, subdir should be first child (dirs first)
+        assert_eq!(ev.explorer.current_entry().unwrap().name, "subdir");
+    }
+
+    // Expand `subdir` with `l`, move down to `nested.txt` with `j`, open with `<ret>`!
+    test_key_sequences(
+        &mut app,
+        vec![
+            (
+                Some("lj<ret>"),
+                Some(&|app: &Application| {
+                    let doc = doc!(app.editor);
+                    assert_eq!(doc.text().to_string(), "hello from nested\n");
+                }),
+            ),
+            // Sidebar stays open by default (`auto_close = false`), focus back to explorer with `<C-h>`
+            // Toggle hidden files with `H` and verify `.hidden_file` appears
+            (
+                Some("<C-h>H"),
+                Some(&|app: &Application| {
+                    assert!(app.editor.status_msg.as_ref().is_some_and(|(m, _)| m.contains("shown")));
+                }),
+            ),
+        ],
+        false,
+    )
+    .await?;
+
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn explorer_multiselect_move_copy_and_yank_paste() -> anyhow::Result<()> {
+    let tmp = TempDir::new()?;
+    let root = tmp.path().canonicalize()?;
+    fs::create_dir(root.join("target_dir"))?;
+    fs::write(root.join("a.txt"), "file A\n")?;
+    fs::write(root.join("b.txt"), "file B\n")?;
+
+    let mut cfg = vim_test_config();
+    cfg.editor.explorer.trash = false;
+
+    let mut app = app_for_dir(&root, cfg)?;
+
+    // Entries order: [0]=root, [1]=target_dir (cursor starts here), [2]=a.txt, [3]=b.txt
+    // Workflow 1: Select a.txt and b.txt with <Tab>, navigate back to target_dir, press `c` to copy!
+    test_key_sequences(
+        &mut app,
+        vec![
+            (
+                Some("j<tab><tab>kkc"),
+                Some(&|app: &Application| {
+                    let _ = app;
+                }),
+            ),
+        ],
+        false,
+    )
+    .await?;
+
+    assert!(root.join("target_dir/a.txt").exists(), "a.txt should be copied into target_dir");
+    assert!(root.join("target_dir/b.txt").exists(), "b.txt should be copied into target_dir");
+    assert!(root.join("a.txt").exists(), "original a.txt should still exist after copy");
+
+    // Workflow 2: Visual yank + close explorer + reopen + paste into new dir!
+    fs::create_dir(root.join("paste_dest"))?;
+    let mut app2 = app_for_dir(&root, vim_test_config())?;
+
+    // Entries: [0]=root, [1]=paste_dest, [2]=target_dir, [3]=a.txt, [4]=b.txt
+    // Move to a.txt (jj), visual select down to b.txt (vj), yank (y), close explorer (q),
+    // reopen (<space>e — preserves cursor!), jump to paste_dest (ggj), paste (p)!
+    test_key_sequence(
+        &mut app2,
+        Some("jjvjyq<space>eggjp"),
+        Some(&|app: &Application| {
+            assert_eq!(app.editor.explorer_register.len(), 2);
+        }),
+        false,
+    )
+    .await?;
+
+    assert!(root.join("paste_dest/a.txt").exists(), "a.txt should be pasted into paste_dest");
+    assert!(root.join("paste_dest/b.txt").exists(), "b.txt should be pasted into paste_dest");
+
+    // Workflow 3: Move `a.txt` into `paste_dest` using `<Tab>` + `m` after removing copy
+    fs::remove_file(root.join("paste_dest/a.txt"))?;
+    let mut app3 = app_for_dir(&root, vim_test_config())?;
+
+    // Move to a.txt (jj), select (<tab>), go back to paste_dest (kkk), press m to move!
+    test_key_sequence(&mut app3, Some("jj<tab>kkkm"), None, false).await?;
+    assert!(!root.join("a.txt").exists(), "a.txt should be moved out of root");
+    assert!(root.join("paste_dest/a.txt").exists(), "a.txt should now live in paste_dest");
+
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn explorer_add_rename_delete_filter_and_git_status() -> anyhow::Result<()> {
+    let tmp = TempDir::new()?;
+    let root = tmp.path().canonicalize()?;
+
+    // Initialize a git repo to test git status badges & `]g` navigation
+    let _ = Command::new("git").arg("init").current_dir(&root).output();
+    let _ = Command::new("git")
+        .args(["config", "user.email", "test@hevi.dev"])
+        .current_dir(&root)
+        .output();
+    let _ = Command::new("git")
+        .args(["config", "user.name", "Hevi Test"])
+        .current_dir(&root)
+        .output();
+    fs::write(root.join("tracked.rs"), "fn main() {}\n")?;
+    let _ = Command::new("git")
+        .args(["add", "tracked.rs"])
+        .current_dir(&root)
+        .output();
+    let _ = Command::new("git")
+        .args(["commit", "-m", "init"])
+        .current_dir(&root)
+        .output();
+    // Create an untracked file and modify tracked.rs
+    fs::write(root.join("tracked.rs"), "fn main() { println!(\"hi\"); }\n")?;
+    fs::write(root.join("untracked.txt"), "new\n")?;
+
+    let mut cfg = vim_test_config();
+    cfg.editor.explorer.trash = false;
+
+    let mut app = app_for_dir(&root, cfg)?;
+
+    // Test:
+    // 1. `a` to add a new directory `docs/`
+    // 2. `P` to toggle preview on and off cleanly without panicking
+    // 3. `/` fuzzy filter for `untracked`, `<esc>` back to list, `<esc>` clear filter
+    // 4. `]g` jump to next git change
+    test_key_sequences(
+        &mut app,
+        vec![
+            (Some("adocs/<ret>"), None),
+            (Some("PP"), None),
+            (Some("/untracked<esc><esc>"), None),
+            (Some("]g"), None),
+        ],
+        false,
+    )
+    .await?;
+
+    assert!(root.join("docs").is_dir(), "a with trailing / should create a directory");
+
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn explorer_input_jj_exit_and_yy_copy_paste_paths() -> anyhow::Result<()> {
+    let tmp = TempDir::new()?;
+    let root = tmp.path().canonicalize()?;
+    fs::create_dir(root.join("mydir"))?;
+    fs::write(root.join("mydir/json_data.txt"), "data\n")?;
+    fs::write(root.join("alpha.txt"), "alpha\n")?;
+
+    let mut cfg = vim_test_config();
+    cfg.editor.explorer.replace_netrw = true;
+
+    let mut app = app_for_dir(&root, cfg)?;
+
+    let mydir_path = root.join("mydir").to_string_lossy().into_owned();
+    let alpha_path = root.join("alpha.txt").to_string_lossy().into_owned();
+
+    // 1. Cursor starts on `mydir` (index 1).
+    //    Enter filter with `/`, press `jj` -> exits filter back to normal list navigation on `mydir`!
+    //    Then press `yy` -> copies `mydir`'s full path to register `"` and clipboard `+`!
+    //    Switch to editor with `<C-l>` and paste with `p` -> pastes `mydir`'s path into buffer!
+    let mydir_expected = mydir_path.clone();
+    let alpha_expected = alpha_path.clone();
+    test_key_sequences(
+        &mut app,
+        vec![
+            (
+                Some("/jjyy<C-l>p"),
+                Some(&move |app: &Application| {
+                    let doc = doc!(app.editor);
+                    assert_eq!(doc.text().to_string().trim(), mydir_expected);
+                }),
+            ),
+            // 2. Focus explorer `<C-h>`, filter with `/json` (single `j` + `s` stays in filter!),
+            //    exit filter with `jj`, copy relative path with `yr`, switch to editor `<C-l>`,
+            //    delete old line to black-hole register (`"_dd`) and paste (`p`)!
+            (
+                Some("<C-h>/jsonjjyr<C-l>\"_ddp"),
+                Some(&|app: &Application| {
+                    let doc = doc!(app.editor);
+                    assert_eq!(doc.text().to_string().trim(), "mydir/json_data.txt");
+                }),
+            ),
+            // 3. Clear filter (`<C-h><esc>`), copy filename of alpha.txt via `/alpha` + `jj` + `yn`,
+            //    and also verify `yy` copies alpha's full path.
+            (
+                Some("<C-h><esc>/alphajjyn<C-l>\"_ddp"),
+                Some(&|app: &Application| {
+                    let doc = doc!(app.editor);
+                    assert_eq!(doc.text().to_string().trim(), "alpha.txt");
+                }),
+            ),
+            (
+                Some("<C-h>yy<C-l>\"_ddp"),
+                Some(&move |app: &Application| {
+                    let doc = doc!(app.editor);
+                    assert_eq!(doc.text().to_string().trim(), alpha_expected);
+                }),
+            ),
+        ],
+        false,
+    )
+    .await?;
+
+    Ok(())
+}

@@ -152,9 +152,16 @@ fn open_impl(cx: &mut compositor::Context, args: Args, action: Action) -> anyhow
         // If the path is a directory, open a file picker on that directory and update the status
         // message
         if let Ok(true) = std::fs::canonicalize(&path).map(|p| p.is_dir()) {
+            let replace_netrw = cx.editor.config().explorer.replace_netrw;
             let callback = async move {
                 let call: job::Callback = job::Callback::EditorCompositor(Box::new(
                     move |editor: &mut Editor, compositor: &mut Compositor| {
+                        if replace_netrw {
+                            if let Some(ev) = compositor.find::<ui::EditorView>() {
+                                ev.open_explorer(editor, Some(path.into_owned()));
+                                return;
+                            }
+                        }
                         let picker =
                             ui::file_picker(editor, path.into_owned()).with_default_action(action);
                         compositor.push(Box::new(overlaid(picker)));
@@ -4120,7 +4127,63 @@ pub const TYPABLE_COMMAND_LIST: &[TypableCommand] = &[
         fun: exclude_workspace,
         completer: CommandCompleter::none(),
         signature: Signature { positionals: (0, None), ..Signature::DEFAULT },
-    }
+    },
+    TypableCommand {
+        name: "explorer",
+        aliases: &["ex", "explorer-toggle"],
+        doc: "Toggle or open the Snacks-style file explorer sidebar. Accepts an optional directory path.",
+        fun: explorer_cmd,
+        completer: CommandCompleter::positional(&[completers::directory]),
+        signature: Signature { positionals: (0, Some(1)), ..Signature::DEFAULT },
+    },
+    TypableCommand {
+        name: "explorer-reveal",
+        aliases: &["ex-reveal"],
+        doc: "Reveal the current buffer's file in the Snacks-style file explorer sidebar.",
+        fun: explorer_reveal_cmd,
+        completer: CommandCompleter::none(),
+        signature: Signature::DEFAULT,
+    },
+    TypableCommand {
+        name: "explorer-focus",
+        aliases: &["ex-focus"],
+        doc: "Open and focus the Snacks-style file explorer sidebar.",
+        fun: explorer_focus_cmd,
+        completer: CommandCompleter::none(),
+        signature: Signature::DEFAULT,
+    },
+    TypableCommand {
+        name: "explorer-close",
+        aliases: &["ex-close"],
+        doc: "Close the Snacks-style file explorer sidebar.",
+        fun: explorer_close_cmd,
+        completer: CommandCompleter::none(),
+        signature: Signature::DEFAULT,
+    },
+    TypableCommand {
+        name: "vim-enable",
+        aliases: &["evil-enable"],
+        doc: "Enable Vim keybindings and verb-noun editing mode.",
+        fun: vim_enable_cmd,
+        completer: CommandCompleter::none(),
+        signature: Signature::DEFAULT,
+    },
+    TypableCommand {
+        name: "vim-disable",
+        aliases: &["evil-disable"],
+        doc: "Disable Vim keybindings and switch back to stock Helix keybindings.",
+        fun: vim_disable_cmd,
+        completer: CommandCompleter::none(),
+        signature: Signature::DEFAULT,
+    },
+    TypableCommand {
+        name: "vim-toggle",
+        aliases: &["evil-toggle"],
+        doc: "Toggle between Vim keybindings and stock Helix keybindings.",
+        fun: vim_toggle_cmd,
+        completer: CommandCompleter::none(),
+        signature: Signature::DEFAULT,
+    },
 ];
 
 pub static TYPABLE_COMMAND_MAP: LazyLock<HashMap<&'static str, &'static TypableCommand>> =
@@ -4622,4 +4685,149 @@ fn exclude_workspace(
     cx.editor.workspace_trust.exclude(&workspace);
     cx.editor.config_events.0.send(ConfigEvent::Refresh)?;
     Ok(())
+}
+
+fn explorer_cmd(
+    cx: &mut compositor::Context,
+    args: Args<'_>,
+    event: PromptEvent,
+) -> anyhow::Result<()> {
+    if event != PromptEvent::Validate {
+        return Ok(());
+    }
+    let dir = args
+        .first()
+        .map(|s| helix_stdx::path::expand_tilde(Path::new(s)).into_owned());
+    let cb = async move {
+        let call = job::Callback::EditorCompositor(Box::new(
+            move |editor: &mut Editor, compositor: &mut Compositor| {
+                if let Some(ev) = compositor.find::<ui::EditorView>() {
+                    if let Some(dir) = dir {
+                        ev.open_explorer(editor, Some(dir));
+                    } else {
+                        ev.toggle_explorer(editor, None);
+                    }
+                }
+            },
+        ));
+        Ok(call)
+    };
+    cx.jobs.callback(cb);
+    Ok(())
+}
+
+fn explorer_reveal_cmd(
+    cx: &mut compositor::Context,
+    _args: Args<'_>,
+    event: PromptEvent,
+) -> anyhow::Result<()> {
+    if event != PromptEvent::Validate {
+        return Ok(());
+    }
+    let current_file = doc!(cx.editor).path().map(Path::to_path_buf);
+    let cb = async move {
+        let call = job::Callback::EditorCompositor(Box::new(
+            move |editor: &mut Editor, compositor: &mut Compositor| {
+                if let Some(ev) = compositor.find::<ui::EditorView>() {
+                    ev.reveal_in_explorer(editor, current_file.as_deref());
+                }
+            },
+        ));
+        Ok(call)
+    };
+    cx.jobs.callback(cb);
+    Ok(())
+}
+
+fn explorer_focus_cmd(
+    cx: &mut compositor::Context,
+    _args: Args<'_>,
+    event: PromptEvent,
+) -> anyhow::Result<()> {
+    if event != PromptEvent::Validate {
+        return Ok(());
+    }
+    let cb = async move {
+        let call = job::Callback::EditorCompositor(Box::new(
+            move |editor: &mut Editor, compositor: &mut Compositor| {
+                if let Some(ev) = compositor.find::<ui::EditorView>() {
+                    ev.open_explorer(editor, None);
+                }
+            },
+        ));
+        Ok(call)
+    };
+    cx.jobs.callback(cb);
+    Ok(())
+}
+
+fn explorer_close_cmd(
+    cx: &mut compositor::Context,
+    _args: Args<'_>,
+    event: PromptEvent,
+) -> anyhow::Result<()> {
+    if event != PromptEvent::Validate {
+        return Ok(());
+    }
+    let cb = async move {
+        let call = job::Callback::EditorCompositor(Box::new(
+            move |_editor: &mut Editor, compositor: &mut Compositor| {
+                if let Some(ev) = compositor.find::<ui::EditorView>() {
+                    ev.close_explorer();
+                }
+            },
+        ));
+        Ok(call)
+    };
+    cx.jobs.callback(cb);
+    Ok(())
+}
+
+fn set_vim_mode_enabled(cx: &mut compositor::Context, enabled: bool) -> anyhow::Result<()> {
+    let mut cfg = (*cx.editor.config()).clone();
+    cfg.vim = enabled;
+    cx.editor
+        .config_events
+        .0
+        .send(ConfigEvent::Update(Box::new(cfg)))?;
+    cx.editor.set_status(if enabled {
+        "Vim mode enabled"
+    } else {
+        "Vim mode disabled (Helix defaults)"
+    });
+    Ok(())
+}
+
+fn vim_enable_cmd(
+    cx: &mut compositor::Context,
+    _args: Args<'_>,
+    event: PromptEvent,
+) -> anyhow::Result<()> {
+    if event != PromptEvent::Validate {
+        return Ok(());
+    }
+    set_vim_mode_enabled(cx, true)
+}
+
+fn vim_disable_cmd(
+    cx: &mut compositor::Context,
+    _args: Args<'_>,
+    event: PromptEvent,
+) -> anyhow::Result<()> {
+    if event != PromptEvent::Validate {
+        return Ok(());
+    }
+    set_vim_mode_enabled(cx, false)
+}
+
+fn vim_toggle_cmd(
+    cx: &mut compositor::Context,
+    _args: Args<'_>,
+    event: PromptEvent,
+) -> anyhow::Result<()> {
+    if event != PromptEvent::Validate {
+        return Ok(());
+    }
+    let current = cx.editor.config().vim;
+    set_vim_mode_enabled(cx, !current)
 }

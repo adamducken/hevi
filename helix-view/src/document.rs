@@ -1940,7 +1940,7 @@ impl Document {
         self.current_revision()
     }
 
-    pub(crate) fn current_revision(&self) -> usize {
+    pub fn current_revision(&self) -> usize {
         let history = self.history.take();
         let current_revision = history.current_revision();
         self.history.set(history);

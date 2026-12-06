@@ -2,6 +2,7 @@ pub(crate) mod dap;
 pub(crate) mod lsp;
 pub(crate) mod syntax;
 pub(crate) mod typed;
+pub(crate) mod vim;
 
 pub use dap::*;
 use futures_util::FutureExt;
@@ -18,6 +19,7 @@ use tui::{
     widgets::Cell,
 };
 pub use typed::*;
+pub use vim::*;
 
 use helix_core::{
     char_idx_at_visual_offset,
@@ -618,6 +620,84 @@ impl MappableCommand {
         goto_prev_tabstop, "Goto next snippet placeholder",
         rotate_selections_first, "Make the first selection your primary one",
         rotate_selections_last, "Make the last selection your primary one",
+        // Vim / evil mode commands
+        vim_move_char_left, "Move cursor left (Vim)",
+        vim_move_char_right, "Move cursor right (Vim)",
+        vim_move_line_down, "Move cursor down (Vim)",
+        vim_move_line_up, "Move cursor up (Vim)",
+        vim_move_next_word_start, "Move to start of next word (Vim)",
+        vim_move_next_long_word_start, "Move to start of next WORD (Vim)",
+        vim_move_next_word_end, "Move to end of word (Vim)",
+        vim_move_next_long_word_end, "Move to end of WORD (Vim)",
+        vim_move_prev_word_start, "Move to start of previous word (Vim)",
+        vim_move_prev_long_word_start, "Move to start of previous WORD (Vim)",
+        vim_move_prev_word_end, "Move to end of previous word (Vim)",
+        vim_move_prev_long_word_end, "Move to end of previous WORD (Vim)",
+        vim_goto_line_start, "Goto start of line col 0 (Vim)",
+        vim_goto_first_nonwhitespace, "Goto first non-blank on line (Vim)",
+        vim_goto_line_end, "Goto end of line (Vim)",
+        vim_goto_file_start, "Goto first line or count line (Vim)",
+        vim_goto_last_line, "Goto last line or count line (Vim)",
+        vim_find_next_char, "Find next char on line (Vim)",
+        vim_find_prev_char, "Find previous char on line (Vim)",
+        vim_till_next_char, "Move till next char on line (Vim)",
+        vim_till_prev_char, "Move till previous char on line (Vim)",
+        vim_repeat_find, "Repeat last f/F/t/T motion (Vim)",
+        vim_repeat_find_reverse, "Repeat last f/F/t/T motion in reverse (Vim)",
+        vim_match_brackets, "Jump to matching bracket (Vim)",
+        vim_goto_prev_paragraph, "Goto previous paragraph (Vim)",
+        vim_goto_next_paragraph, "Goto next paragraph (Vim)",
+        vim_goto_window_top, "Goto top of window (Vim)",
+        vim_goto_window_center, "Goto middle of window (Vim)",
+        vim_goto_window_bottom, "Goto bottom of window (Vim)",
+        vim_search_next, "Next search match (Vim)",
+        vim_search_prev, "Previous search match (Vim)",
+        vim_search_word_forward, "Search word under cursor forward (Vim)",
+        vim_search_word_backward, "Search word under cursor backward (Vim)",
+        vim_normal_mode, "Return to Normal mode (Vim)",
+        vim_visual_mode, "Toggle Visual mode (Vim)",
+        vim_visual_line_mode, "Toggle Visual Line mode (Vim)",
+        vim_visual_block_mode, "Toggle Visual Block mode (Vim)",
+        vim_visual_textobject_inner, "Select inner text object in Visual mode (Vim)",
+        vim_visual_textobject_around, "Select around text object in Visual mode (Vim)",
+        vim_operator_delete, "Delete operator (Vim)",
+        vim_operator_change, "Change operator (Vim)",
+        vim_operator_yank, "Yank operator (Vim)",
+        vim_operator_indent, "Indent operator (Vim)",
+        vim_operator_unindent, "Unindent operator (Vim)",
+        vim_operator_format, "Format operator (Vim)",
+        vim_operator_lowercase, "Lowercase operator (Vim)",
+        vim_operator_uppercase, "Uppercase operator (Vim)",
+        vim_operator_toggle_case, "Toggle case operator (Vim)",
+        vim_operator_comment, "Toggle comment operator (Vim)",
+        vim_delete_char, "Delete character under cursor (Vim)",
+        vim_delete_char_before, "Delete character before cursor (Vim)",
+        vim_delete_to_line_end, "Delete to end of line (Vim)",
+        vim_change_to_line_end, "Change to end of line (Vim)",
+        vim_yank_to_line_end, "Yank to end of line (Vim)",
+        vim_substitute_char, "Substitute character (Vim)",
+        vim_substitute_line, "Substitute line (Vim)",
+        vim_replace_char, "Replace character under cursor (Vim)",
+        vim_paste_after, "Paste after cursor/line (Vim)",
+        vim_paste_before, "Paste before cursor/line (Vim)",
+        vim_toggle_char_case, "Toggle case of char under cursor (Vim)",
+        vim_join_lines, "Join lines (Vim)",
+        vim_undo, "Undo (Vim)",
+        vim_redo, "Redo (Vim)",
+        vim_append_mode, "Append after cursor (Vim)",
+        vim_insert_at_line_start, "Insert at first non-blank / block start (Vim)",
+        vim_insert_at_line_end, "Insert at end of line / block end (Vim)",
+        vim_flip_selection, "Flip selection anchor and head (Vim)",
+        vim_record_macro, "Record macro to register (Vim)",
+        vim_replay_macro, "Replay macro from register (Vim)",
+        vim_save_and_quit, "Save and quit (ZZ)",
+        vim_force_quit, "Force quit without saving (ZQ)",
+        vim_jump_view_left, "Jump to left split or Explorer sidebar",
+        vim_jump_view_right, "Jump to right split or Explorer sidebar",
+        // Snacks-style file explorer sidebar commands
+        snacks_explorer_toggle, "Toggle Snacks-style file explorer sidebar",
+        snacks_explorer_open_cwd, "Toggle file explorer in current buffer directory",
+        snacks_explorer_reveal, "Reveal current file in file explorer sidebar",
     );
 }
 
@@ -2572,6 +2652,10 @@ fn make_search_word_bounded(cx: &mut Context) {
 }
 
 fn global_search(cx: &mut Context) {
+    global_search_in_dir(cx, None);
+}
+
+pub(crate) fn global_search_in_dir(cx: &mut Context, custom_root: Option<PathBuf>) {
     #[derive(Debug)]
     struct FileResult<'a> {
         path: Cow<'a, Path>,
@@ -2595,6 +2679,7 @@ fn global_search(cx: &mut Context) {
         smart_case: bool,
         file_picker_config: helix_view::editor::FilePickerConfig,
         style: PathStyleConfig,
+        custom_root: Option<PathBuf>,
     }
 
     let config = cx.editor.config();
@@ -2602,6 +2687,7 @@ fn global_search(cx: &mut Context) {
         smart_case: config.search.smart_case,
         file_picker_config: config.file_picker.clone(),
         style: PathStyleConfig::new(&cx.editor.theme),
+        custom_root,
     };
 
     let columns = [
@@ -2621,9 +2707,12 @@ fn global_search(cx: &mut Context) {
             return async { Ok(()) }.boxed();
         }
 
-        let search_root = helix_stdx::env::current_working_dir();
+        let search_root = config
+            .custom_root
+            .clone()
+            .unwrap_or_else(helix_stdx::env::current_working_dir);
         if !search_root.exists() {
-            return async { Err(anyhow::anyhow!("Current working directory does not exist")) }
+            return async { Err(anyhow::anyhow!("Search directory does not exist")) }
                 .boxed();
         }
 
@@ -3993,7 +4082,11 @@ fn open_above(cx: &mut Context) {
 }
 
 fn normal_mode(cx: &mut Context) {
-    cx.editor.enter_normal_mode();
+    if cx.editor.config().vim {
+        vim::vim_normal_mode(cx);
+    } else {
+        cx.editor.enter_normal_mode();
+    }
 }
 
 // Store a jump on the jumplist.

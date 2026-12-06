@@ -1,8 +1,17 @@
 pub mod default;
 pub mod macros;
+pub mod vim;
 
 pub use crate::commands::MappableCommand;
 pub use default::default;
+
+pub fn default_for_vim(vim: bool) -> HashMap<Mode, KeyTrie> {
+    if vim {
+        vim::default()
+    } else {
+        default::default()
+    }
+}
 
 use arc_swap::{
     access::{DynAccess, DynGuard},

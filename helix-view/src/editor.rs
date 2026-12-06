@@ -267,6 +267,77 @@ impl Default for FileExplorerConfig {
     }
 }
 
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum ExplorerPosition {
+    #[default]
+    Left,
+    Right,
+}
+
+/// Configuration for the docked Snacks-style file explorer sidebar (`[editor.explorer]`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case", default, deny_unknown_fields)]
+pub struct SnacksExplorerConfig {
+    /// Sidebar position (`left` or `right`). Defaults to `left`.
+    pub position: ExplorerPosition,
+    /// Sidebar width in terminal columns. Defaults to 36.
+    pub width: u16,
+    /// Show hidden files (dotfiles) initially. Toggle with `H`. Defaults to `false`.
+    pub hidden: bool,
+    /// Show gitignored files initially. Toggle with `I`. Defaults to `false`.
+    pub ignored: bool,
+    /// Show git status indicators on files and aggregate status on directories. Defaults to `true`.
+    pub git_status: bool,
+    /// Show LSP diagnostic indicators on files and directories. Defaults to `true`.
+    pub diagnostics: bool,
+    /// Move deleted files to system trash instead of permanently deleting them. Defaults to `true`.
+    pub trash: bool,
+    /// Automatically open the explorer when opening a directory (CLI or `:open <dir>`). Defaults to `true`.
+    pub replace_netrw: bool,
+    /// Automatically close the explorer sidebar after opening a file. Defaults to `false`.
+    pub auto_close: bool,
+    /// Keep the currently focused buffer's file revealed in the explorer. Defaults to `true`.
+    pub follow_file: bool,
+    /// Display Nerd Font file/folder icons. Defaults to `true`.
+    pub icons: bool,
+}
+
+impl Default for SnacksExplorerConfig {
+    fn default() -> Self {
+        Self {
+            position: ExplorerPosition::Left,
+            width: 36,
+            hidden: false,
+            ignored: false,
+            git_status: true,
+            diagnostics: true,
+            trash: true,
+            replace_netrw: true,
+            auto_close: false,
+            follow_file: true,
+            icons: true,
+        }
+    }
+}
+
+/// Sub-mode for Vim visual selections when `editor.mode == Mode::Select`.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub enum VisualMode {
+    #[default]
+    Char,
+    Line,
+    Block,
+}
+
+/// Last Vim character find/till motion (`f`/`F`/`t`/`T`) for `;` and `,` repeat.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct VimFindMotion {
+    pub ch: char,
+    pub forward: bool,
+    pub inclusive: bool,
+}
+
 fn serialize_alphabet<S>(alphabet: &[char], serializer: S) -> Result<S::Ok, S::Error>
 where
     S: Serializer,
@@ -435,6 +506,11 @@ pub struct Config {
     pub buffer_picker: BufferPickerConfig,
     /// Workspace-trust configuration.
     pub workspace_trust: WorkspaceTrustConfig,
+    /// Enable Vim keybindings and verb-noun editing (evil mode). Defaults to `true`.
+    #[serde(alias = "evil")]
+    pub vim: bool,
+    /// Docked Snacks-style file explorer sidebar configuration.
+    pub explorer: SnacksExplorerConfig,
 }
 
 /// User-facing configuration for `[editor.workspace-trust]`.
@@ -1216,6 +1292,8 @@ impl Default for Config {
             kitty_keyboard_protocol: Default::default(),
             buffer_picker: BufferPickerConfig::default(),
             workspace_trust: WorkspaceTrustConfig::default(),
+            vim: true,
+            explorer: SnacksExplorerConfig::default(),
         }
     }
 }
@@ -1319,6 +1397,12 @@ pub struct Editor {
     pub mouse_down_range: Option<Range>,
     pub cursor_cache: CursorCache,
     pub workspace_trust: WorkspaceTrust,
+    /// Active Vim visual sub-mode (`Char`, `Line`, or `Block`) when in `Mode::Select`.
+    pub visual_mode: VisualMode,
+    /// Last Vim `f`/`F`/`t`/`T` motion for `;` and `,` repetition.
+    pub vim_find_motion: Option<VimFindMotion>,
+    /// Persistent yank register for the Snacks-style file explorer (`y`/`p`).
+    pub explorer_register: Vec<PathBuf>,
 }
 
 pub type Motion = Box<dyn Fn(&mut Editor)>;
@@ -1444,6 +1528,9 @@ impl Editor {
             cursor_cache: CursorCache::default(),
             dir_stack: VecDeque::with_capacity(DIR_STACK_CAP),
             workspace_trust,
+            visual_mode: VisualMode::Char,
+            vim_find_motion: None,
+            explorer_register: Vec::new(),
         }
     }
 
@@ -2504,10 +2591,12 @@ impl Editor {
         use helix_core::graphemes;
 
         if self.mode == Mode::Normal {
+            self.visual_mode = VisualMode::Char;
             return;
         }
 
         self.mode = Mode::Normal;
+        self.visual_mode = VisualMode::Char;
         let (view, doc) = current!(self);
 
         try_restore_indent(doc, view);

@@ -168,8 +168,13 @@ where
     let visible = context.focused;
     let config = context.editor.config();
     let modenames = &config.statusline.mode;
-    let mode_str = match context.editor.mode() {
+    let mode_str: &str = match context.editor.mode() {
         Mode::Insert => &modenames.insert,
+        Mode::Select if config.vim => match context.editor.visual_mode {
+            helix_view::editor::VisualMode::Char => "VIS",
+            helix_view::editor::VisualMode::Line => "V-LINE",
+            helix_view::editor::VisualMode::Block => "V-BLOCK",
+        },
         Mode::Select => &modenames.select,
         Mode::Normal => &modenames.normal,
     };

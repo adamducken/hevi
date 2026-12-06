@@ -290,6 +290,20 @@ pub fn temp_file_with_contents<S: AsRef<str>>(
     Ok(temp_file)
 }
 
+pub fn vim_test_config() -> Config {
+    let mut editor = test_editor_config();
+    editor.vim = true;
+    Config {
+        editor,
+        keys: helix_term::keymap::vim::default(),
+        ..Default::default()
+    }
+}
+
+pub fn vim_app_builder() -> AppBuilder {
+    AppBuilder::new().with_raw_config(vim_test_config())
+}
+
 /// Generates a config with defaults more suitable for integration tests
 pub fn test_config() -> Config {
     Config {
@@ -322,6 +336,9 @@ pub fn test_editor_config() -> helix_view::editor::Config {
             level: helix_loader::workspace_trust::ImplicitTrustLevel::Insecure,
             ..Default::default()
         },
+        // Keep upstream Helix integration tests on stock Helix keybindings;
+        // Vim/Hevi tests use `vim_app_builder()`.
+        vim: false,
         ..Default::default()
     }
 }
@@ -389,6 +406,12 @@ impl AppBuilder {
     pub fn with_config(mut self, mut config: Config) -> Self {
         let keys = replace(&mut config.keys, helix_term::keymap::default());
         merge_keys(&mut config.keys, keys);
+        self.config = config;
+        self
+    }
+
+    #[allow(dead_code)]
+    pub fn with_raw_config(mut self, config: Config) -> Self {
         self.config = config;
         self
     }

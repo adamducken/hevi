@@ -7,6 +7,7 @@ use crate::{
     keymap::{KeymapResult, Keymaps},
     ui::{
         document::{render_document, LinePos, TextRenderer},
+        explorer::SnacksExplorer,
         statusline,
         text_decorations::{self, Decoration, DecorationManager, InlineDiagnostics},
         Completion, ProgressSpinners,
@@ -25,13 +26,19 @@ use helix_core::{
 use helix_view::{
     annotations::diagnostics::DiagnosticFilter,
     document::{Mode, SCRATCH_BUFFER_NAME},
-    editor::{CompleteAction, CursorShapeConfig},
+    editor::{CompleteAction, CursorShapeConfig, ExplorerPosition},
     graphics::{Color, CursorKind, Modifier, Rect, Style},
     input::{KeyEvent, MouseButton, MouseEvent, MouseEventKind},
     keyboard::{KeyCode, KeyModifiers},
-    Document, Editor, Theme, View, ViewId,
+    Document, DocumentId, Editor, Theme, View, ViewId,
 };
-use std::{mem::take, num::NonZeroUsize, ops, path::PathBuf, rc::Rc};
+use std::{
+    mem::take,
+    num::NonZeroUsize,
+    ops,
+    path::{Path, PathBuf},
+    rc::Rc,
+};
 
 use tui::{buffer::Buffer as Surface, text::Span};
 
@@ -44,6 +51,17 @@ pub struct EditorView {
     spinners: ProgressSpinners,
     /// Tracks if the terminal window is focused by reaction to terminal focus events
     terminal_focused: bool,
+    /// Docked Snacks-style file explorer sidebar
+    pub explorer: SnacksExplorer,
+    /// Whether keyboard focus is currently on the file explorer sidebar
+    pub explorer_focused: bool,
+    /// Tracks last followed document path for `explorer.follow_file`
+    last_followed_doc: Option<PathBuf>,
+    /// Vim `.` dot-repeat buffer and replay state
+    vim_dot_buf: Vec<KeyEvent>,
+    vim_dot_start_rev: Option<(DocumentId, usize)>,
+    vim_last_edit: Vec<KeyEvent>,
+    vim_replaying_dot: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -67,6 +85,87 @@ impl EditorView {
             completion: None,
             spinners: ProgressSpinners::default(),
             terminal_focused: true,
+            explorer: SnacksExplorer::new(),
+            explorer_focused: false,
+            last_followed_doc: None,
+            vim_dot_buf: Vec::new(),
+            vim_dot_start_rev: None,
+            vim_last_edit: Vec::new(),
+            vim_replaying_dot: false,
+        }
+    }
+
+    pub fn open_explorer(&mut self, editor: &Editor, root: Option<PathBuf>) {
+        self.explorer.open(editor, root);
+        self.explorer_focused = true;
+    }
+
+    pub fn toggle_explorer(&mut self, editor: &Editor, root: Option<PathBuf>) {
+        if self.explorer.is_open() {
+            if self.explorer_focused || root.is_none() {
+                self.explorer.close();
+                self.explorer_focused = false;
+            } else {
+                self.explorer.open(editor, root);
+                self.explorer_focused = true;
+            }
+        } else {
+            self.explorer.open(editor, root);
+            self.explorer_focused = true;
+        }
+    }
+
+    pub fn reveal_in_explorer(&mut self, editor: &Editor, path: Option<&Path>) {
+        if let Some(p) = path {
+            self.explorer.reveal(editor, p);
+        } else {
+            self.explorer.open(editor, None);
+        }
+        self.explorer_focused = true;
+    }
+
+    pub fn focus_explorer_if_open(&mut self) {
+        if self.explorer.is_open() {
+            self.explorer_focused = true;
+        }
+    }
+
+    pub fn close_explorer(&mut self) {
+        self.explorer.close();
+        self.explorer_focused = false;
+    }
+
+    fn compute_layout(&self, area: Rect, editor: &Editor) -> (Option<(Rect, u16)>, Rect) {
+        let content_area = area.clip_bottom(1);
+        if !self.explorer.is_open() || content_area.width < 28 {
+            return (None, content_area);
+        }
+        let cfg = &editor.config().explorer;
+        let max_sidebar = content_area.width.saturating_sub(20);
+        let width = cfg.width.clamp(16, max_sidebar.max(16));
+        if content_area.width <= width + 1 {
+            return (None, content_area);
+        }
+
+        match cfg.position {
+            ExplorerPosition::Left => {
+                let explorer_area = Rect::new(content_area.x, content_area.y, width, content_area.height);
+                let divider_x = explorer_area.right();
+                let editor_area = Rect::new(
+                    divider_x + 1,
+                    content_area.y,
+                    content_area.width.saturating_sub(width + 1),
+                    content_area.height,
+                );
+                (Some((explorer_area, divider_x)), editor_area)
+            }
+            ExplorerPosition::Right => {
+                let editor_width = content_area.width.saturating_sub(width + 1);
+                let editor_area = Rect::new(content_area.x, content_area.y, editor_width, content_area.height);
+                let divider_x = editor_area.right();
+                let explorer_area = Rect::new(divider_x + 1, content_area.y, width, content_area.height);
+                (Some((explorer_area, divider_x)), editor_area)
+            }
         }
     }
 
@@ -699,14 +798,14 @@ impl EditorView {
             };
 
             let text = format!(" {}{} ", fname, if doc.is_modified() { "[+]" } else { "" });
-            let used_width = viewport.x.saturating_sub(x);
-            let rem_width = surface.area.width.saturating_sub(used_width);
+            let used_width = x.saturating_sub(viewport.x);
+            let rem_width = viewport.width.saturating_sub(used_width);
 
             x = surface
                 .set_stringn(x, viewport.y, &text, rem_width as usize, style)
                 .0;
 
-            if x >= surface.area.right() {
+            if x >= viewport.right() {
                 break;
             }
         }
@@ -1458,6 +1557,121 @@ impl Component for EditorView {
         event: &Event,
         context: &mut crate::compositor::Context,
     ) -> EventResult {
+        // Route mouse events hitting the docked Explorer sidebar
+        if let Event::Mouse(mouse) = event {
+            if self.explorer.is_open() {
+                let ex_area = self.explorer.last_area();
+                let in_explorer = mouse.column >= ex_area.left()
+                    && mouse.column < ex_area.right()
+                    && mouse.row >= ex_area.top()
+                    && mouse.row < ex_area.bottom();
+                if in_explorer {
+                    if matches!(mouse.kind, MouseEventKind::Down(MouseButton::Left)) {
+                        self.explorer_focused = true;
+                    }
+                    let (res, unfocus) = self.explorer.handle_mouse(mouse, context);
+                    if unfocus {
+                        self.explorer_focused = false;
+                    }
+                    return res;
+                } else if matches!(mouse.kind, MouseEventKind::Down(MouseButton::Left)) {
+                    self.explorer_focused = false;
+                }
+            }
+        }
+
+        // Route keyboard events when the docked Explorer sidebar has focus
+        if let Event::Key(mut key) = *event {
+            if self.explorer.is_open() && self.explorer_focused {
+                canonicalize_key(&mut key);
+                context.editor.status_msg = None;
+                let (res, unfocus) = self.explorer.handle_key(key, context);
+                if unfocus {
+                    self.explorer_focused = false;
+                }
+                return res;
+            }
+        }
+
+        // Intercept Vim `.` (dot repeat) before normal dispatch when Vim mode is active
+        if let Event::Key(key) = *event {
+            let vim_enabled = context.editor.config().vim;
+            if vim_enabled
+                && !self.vim_replaying_dot
+                && context.editor.mode() == Mode::Normal
+                && self.on_next_key.is_none()
+                && self.keymaps.pending().is_empty()
+                && key == key!('.')
+                && !self.vim_last_edit.is_empty()
+            {
+                let repeat_count = context.editor.count.take().map_or(1, NonZeroUsize::get);
+                let replay_keys = self.vim_last_edit.clone();
+                self.vim_replaying_dot = true;
+                let mut last_result = EventResult::Consumed(None);
+                for _ in 0..repeat_count {
+                    for rk in &replay_keys {
+                        last_result = self.handle_event(&Event::Key(*rk), context);
+                    }
+                }
+                self.vim_replaying_dot = false;
+                return last_result;
+            }
+        }
+
+        // Track Vim keystrokes for `.` dot-repeat
+        let vim_enabled = context.editor.config().vim;
+        if let Event::Key(mut rec_key) = *event {
+            if vim_enabled && !self.vim_replaying_dot {
+                canonicalize_key(&mut rec_key);
+                let mode = context.editor.mode();
+                if self.vim_dot_start_rev.is_some() {
+                    self.vim_dot_buf.push(rec_key);
+                } else if mode == Mode::Normal
+                    && self.on_next_key.is_none()
+                    && self.keymaps.pending().is_empty()
+                {
+                    let starts_edit = matches!(
+                        (rec_key.code, rec_key.modifiers),
+                        (
+                            KeyCode::Char(
+                                '1'..='9'
+                                    | 'd'
+                                    | 'c'
+                                    | 'x'
+                                    | 'X'
+                                    | 'D'
+                                    | 'C'
+                                    | 's'
+                                    | 'S'
+                                    | 'p'
+                                    | 'P'
+                                    | 'r'
+                                    | '~'
+                                    | 'J'
+                                    | '>'
+                                    | '<'
+                                    | '='
+                                    | 'i'
+                                    | 'I'
+                                    | 'a'
+                                    | 'A'
+                                    | 'o'
+                                    | 'O'
+                                    | 'g'
+                            ),
+                            KeyModifiers::NONE | KeyModifiers::SHIFT
+                        )
+                    );
+                    if starts_edit {
+                        let (_, doc) = helix_view::current_ref!(context.editor);
+                        self.vim_dot_start_rev = Some((doc.id(), doc.current_revision()));
+                        self.vim_dot_buf.clear();
+                        self.vim_dot_buf.push(rec_key);
+                    }
+                }
+            }
+        }
+
         let mut cx = commands::Context {
             editor: context.editor,
             count: None,
@@ -1583,6 +1797,23 @@ impl Component for EditorView {
                 if mode != Mode::Insert {
                     doc.append_changes_to_history(view);
                 }
+
+                // Finalize Vim `.` dot-repeat recording once back in idle Normal mode
+                if vim_enabled
+                    && !self.vim_replaying_dot
+                    && mode == Mode::Normal
+                    && self.on_next_key.is_none()
+                    && self.keymaps.pending().is_empty()
+                    && cx.editor.count.is_none()
+                {
+                    if let Some((start_doc_id, start_rev)) = self.vim_dot_start_rev.take() {
+                        if doc.id() == start_doc_id && doc.current_revision() != start_rev {
+                            self.vim_last_edit = take(&mut self.vim_dot_buf);
+                        } else {
+                            self.vim_dot_buf.clear();
+                        }
+                    }
+                }
                 let callback = if callbacks.is_empty() {
                     None
                 } else {
@@ -1624,6 +1855,26 @@ impl Component for EditorView {
     fn render(&mut self, area: Rect, surface: &mut Surface, cx: &mut Context) {
         // clear with background color
         surface.set_style(area, cx.editor.theme.get("ui.background"));
+
+        // Auto-follow active buffer in Explorer sidebar if configured
+        if self.explorer.is_open()
+            && !self.explorer_focused
+            && cx.editor.config().explorer.follow_file
+        {
+            let cur_path = cx
+                .editor
+                .tree
+                .try_get(cx.editor.tree.focus)
+                .and_then(|v| cx.editor.document(v.doc))
+                .and_then(|d| d.path().map(Path::to_path_buf));
+            if cur_path != self.last_followed_doc {
+                if let Some(ref p) = cur_path {
+                    self.explorer.follow_file(cx.editor, p);
+                }
+                self.last_followed_doc = cur_path;
+            }
+        }
+
         let config = cx.editor.config();
 
         // check if bufferline should be rendered
@@ -1634,8 +1885,8 @@ impl Component for EditorView {
             _ => false,
         };
 
-        // -1 for commandline and -1 for bufferline
-        let mut editor_area = area.clip_bottom(1);
+        let (sidebar_layout, mut editor_area) = self.compute_layout(area, cx.editor);
+        let bufferline_area = editor_area.with_height(1);
         if use_bufferline {
             editor_area = editor_area.clip_top(1);
         }
@@ -1644,12 +1895,35 @@ impl Component for EditorView {
         cx.editor.resize(editor_area);
 
         if use_bufferline {
-            Self::render_bufferline(cx.editor, area.with_height(1), surface);
+            Self::render_bufferline(cx.editor, bufferline_area, surface);
         }
 
         for (view, is_focused) in cx.editor.tree.views() {
             let doc = cx.editor.document(view.doc).unwrap();
-            self.render_view(cx.editor, doc, view, area, surface, is_focused);
+            self.render_view(
+                cx.editor,
+                doc,
+                view,
+                editor_area,
+                surface,
+                is_focused && !self.explorer_focused,
+            );
+        }
+
+        if let Some((explorer_area, divider_x)) = sidebar_layout {
+            let border_style = cx.editor.theme.get("ui.window");
+            for y in explorer_area.top()..explorer_area.bottom() {
+                surface[(divider_x, y)]
+                    .set_symbol(tui::symbols::line::VERTICAL)
+                    .set_style(border_style);
+            }
+            self.explorer.render(
+                explorer_area,
+                editor_area,
+                surface,
+                cx,
+                self.explorer_focused,
+            );
         }
 
         if config.auto_info {
@@ -1741,6 +2015,9 @@ impl Component for EditorView {
     }
 
     fn cursor(&self, _area: Rect, editor: &Editor) -> (Option<Position>, CursorKind) {
+        if self.explorer.is_open() && self.explorer_focused {
+            return self.explorer.cursor();
+        }
         match editor.cursor() {
             // all block cursors are drawn manually
             (pos, CursorKind::Block) => {

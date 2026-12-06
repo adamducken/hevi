@@ -149,10 +149,17 @@ impl Application {
         } else if !args.files.is_empty() {
             let mut files_it = args.files.into_iter().peekable();
 
-            // If the first file is a directory, skip it and open a picker
+            // If the first file is a directory, open the docked Snacks explorer (replace_netrw)
+            // or fall back to the file picker if replace_netrw is disabled.
             if let Some((first, _)) = files_it.next_if(|(p, _)| p.is_dir()) {
-                let picker = ui::file_picker(&editor, first);
-                compositor.push(Box::new(overlaid(picker)));
+                if editor.config().explorer.replace_netrw {
+                    if let Some(ev) = compositor.find::<ui::EditorView>() {
+                        ev.open_explorer(&editor, Some(first));
+                    }
+                } else {
+                    let picker = ui::file_picker(&editor, first);
+                    compositor.push(Box::new(overlaid(picker)));
+                }
             }
 
             // If there are any more files specified, open them
@@ -374,6 +381,11 @@ impl Application {
         }
     }
 
+    #[cfg(feature = "integration")]
+    pub fn compositor_mut(&mut self) -> &mut Compositor {
+        &mut self.compositor
+    }
+
     pub fn handle_config_events(&mut self, config_event: ConfigEvent) {
         let old_editor_config = self.editor.config();
 
@@ -385,7 +397,11 @@ impl Application {
             // the Application can apply it.
             ConfigEvent::Update(editor_config) => {
                 let mut app_config = (*self.config.load().clone()).clone();
+                let vim_changed = app_config.editor.vim != editor_config.vim;
                 app_config.editor = *editor_config;
+                if vim_changed {
+                    app_config.keys = crate::keymap::default_for_vim(app_config.editor.vim);
+                }
                 if let Err(err) = self.terminal.reconfigure((&app_config.editor).into()) {
                     self.editor.set_error(err.to_string());
                 };
@@ -654,6 +670,11 @@ impl Application {
             "'{}' written, {lines}L {size}",
             get_relative_path(&doc_save_event.path).to_string_lossy(),
         ));
+        if let Some(ev) = self.compositor.find::<ui::EditorView>() {
+            if ev.explorer.is_open() {
+                ev.explorer.refresh(&self.editor);
+            }
+        }
     }
 
     #[inline(always)]

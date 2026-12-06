@@ -1,64 +1,78 @@
-<div align="center">
+# Hevi
 
-<h1>
-<picture>
-  <source media="(prefers-color-scheme: dark)" srcset="logo_dark.svg">
-  <source media="(prefers-color-scheme: light)" srcset="logo_light.svg">
-  <img alt="Helix" height="128" src="logo_light.svg">
-</picture>
-</h1>
+**Hevi** is a fork of [Helix](https://github.com/helix-editor/helix) that combines Helix's native speed, tree-sitter syntax engine, and built-in LSP with:
 
-[![Build status](https://github.com/helix-editor/helix/actions/workflows/build.yml/badge.svg)](https://github.com/helix-editor/helix/actions)
-[![GitHub Release](https://img.shields.io/github/v/release/helix-editor/helix)](https://github.com/helix-editor/helix/releases/latest)
-[![Documentation](https://shields.io/badge/-documentation-452859)](https://docs.helix-editor.com/)
-[![GitHub contributors](https://img.shields.io/github/contributors/helix-editor/helix)](https://github.com/helix-editor/helix/graphs/contributors)
-[![Matrix Space](https://img.shields.io/matrix/helix-community:matrix.org)](https://matrix.to/#/#helix-community:matrix.org)
+1. **Vim keybindings & verb-noun editing** (enabled by default, toggleable at runtime)
+2. **A docked `snacks.nvim`-style file explorer sidebar** on the left side
 
-</div>
+---
 
-![Screenshot](./screenshot.png)
+## Features added on top of Helix
 
-A [Kakoune](https://github.com/mawww/kakoune) / [Neovim](https://github.com/neovim/neovim) inspired editor, written in Rust.
+### Vim Mode (`editor.vim = true`)
+- **Verb-noun operators with pre- and post-operator counts**: `d`, `c`, `y`, `>`, `<`, `=`, `gc` (comments), `gu`, `gU`, `g~` (e.g. `dd`, `2dd`, `dw`, `d2w`, `cw`, `cc`, `ciw`, `ci"`, `da(`, `dj`, `dgg`, `dG`, `dfx`, `dt)`, `d%`, `gcc`, `D`, `C`, `Y`, `S`).
+- **True Vim single-cursor motions**: `h/j/k/l`, `w/W/e/E/b/B/ge/gE`, `0/^/$`, `gg/G`, line-local `f/F/t/T` with `;`/`,`, `%`, `{`/`}`, `H/M/L`, `*`/`#`/`n`/`N`.
+- **Visual modes**: `v` (`VIS`), `V` (`V-LINE`), `<C-v>` (`V-BLOCK` with multi-cursor `I`/`A`), plus `i<obj>` / `a<obj>` text objects (`viw`, `va"`, `vi{`, `vaf`, etc.).
+- **Direct edits & `.` repeat**: `x`/`X`, `s`/`S`, `r`, `~`, `J`, `u`/`<C-r>`, linewise & charwise `p`/`P`, `q<reg>`/`@<reg>`, `ZZ`/`ZQ`, `K` hover, `<C-h/j/k/l>` window navigation (seamlessly crossing into and out of the Explorer sidebar), and `.` dot-repeat for both normal-mode and insert/change edits.
+- **Runtime toggle**: `:vim-enable`, `:vim-disable`, `:vim-toggle` (aliases `:evil-enable`, `:evil-disable`, `:evil-toggle`), or set `vim = false` (alias `evil = false`) under `[editor]` to fall back to stock Helix bindings.
 
-The editing model is very heavily based on Kakoune; during development I found
-myself agreeing with most of Kakoune's design decisions.
+### Docked Snacks-style File Explorer (`[editor.explorer]`)
+- **Left sidebar layout** with a rounded `Explorer` fuzzy filter box (`>` prompt + `N/M` match counter), box-drawing tree lines, Nerd Font file/folder icons, full-row cursor highlight with left accent bar, live git status & LSP diagnostics badges (aggregated up to parent directories), and mouse click/scroll support.
+- **Opens automatically** when launching `hevi <dir>` or running `:open <dir>` (`replace-netrw = true`).
+- **Commands & triggers**: `<Space>e` (toggle sidebar), `<Space>E` (toggle at current buffer dir), `<Space>.` / `:explorer-reveal` (reveal current file), `<C-h>` / `<C-l>` (switch focus between Explorer and editor splits).
+- **Navigation**: `j`/`k`, `gg`/`G`, `<C-d>`/`<C-u>`, `<CR>`/`l` (open file or toggle dir), `<S-CR>`/`<C-v>` (vsplit), `<C-s>` (hsplit), `h` (close dir or jump to parent), `<BS>` (up one dir), `.` (focus dir as root), `H` (toggle hidden), `I` (toggle gitignored), `Z` (close all dirs), `u` (refresh), `/` or `i` (fuzzy filter — press `jj` or `<Esc>` to return to normal list navigation), `q` (close), `?` (help popup).
+- **Selection & File Operations**:
+  - `<Tab>` multi-select and `v`/`V` visual selection
+  - `m` move selected files to current dir (or rename single file)
+  - `c` copy selected files to current dir (or copy single file to new name)
+  - `r` rename (with Helix LSP `willRename`/`didRename` & buffer tracking)
+  - `a` add file or directory (end with `/` for directories)
+  - `yy` / `yr` / `yn` copy full path / relative path / filename to system clipboard & default register
+  - `y` / `p` persistent file yank/paste register across explorer sessions
+  - `d` delete with confirmation (uses system trash by default)
+  - `o` open with system application
+- **Quick Actions & Jumps**: `<Space>/` ripgrep search in current directory, `<C-t>` open terminal in dir, `<C-c>` cd to dir, `P` toggle live syntax-highlighted preview, `]g`/`[g` next/prev git change, `]d`/`[d`, `]e`/`[e`, `]w`/`[w` next/prev diagnostics.
 
-For more information, see the [website](https://helix-editor.com) or
-[documentation](https://docs.helix-editor.com/).
+---
 
-All shortcuts/keymaps can be found [in the documentation on the website](https://docs.helix-editor.com/keymap.html).
+## Configuration (`~/.config/helix/config.toml`)
 
-[Troubleshooting](https://github.com/helix-editor/helix/wiki/Troubleshooting)
+```toml
+[editor]
+vim = true # alias: evil = true
 
-# Features
+[editor.explorer]
+position = "left"    # "left" or "right"
+width = 36
+hidden = false
+ignored = false
+git-status = true
+diagnostics = true
+trash = true
+replace-netrw = true
+auto-close = false
+follow-file = true
+icons = true
+```
 
-- Vim-like modal editing
-- Multiple selections
-- Built-in language server support
-- Smart, incremental syntax highlighting and code editing via tree-sitter
+---
 
-Although it's primarily a terminal-based editor, I am interested in exploring
-a custom renderer (similar to Emacs) using wgpu.
+## Build & Install
 
-Note: Only certain languages have indentation definitions at the moment. Check
-`runtime/queries/<lang>/` for `indents.scm`.
+```bash
+cargo install --path helix-term --locked
+ln -sfn "$PWD/runtime" ~/.config/helix/runtime
+```
 
-# Installation
+Then run:
 
-[Installation documentation](https://docs.helix-editor.com/install.html).
+```bash
+hevi .        # open directory with the Explorer sidebar focused
+hevi file.rs  # open file directly (<Space>e toggles the Explorer)
+```
 
-[![Packaging status](https://repology.org/badge/vertical-allrepos/helix-editor.svg?exclude_unsupported=1)](https://repology.org/project/helix-editor/versions)
+---
 
-# Contributing
+## Upstream
 
-Contributing guidelines can be found [here](./docs/CONTRIBUTING.md).
-
-# Getting help
-
-Your question might already be answered on the [FAQ](https://github.com/helix-editor/helix/wiki/FAQ).
-
-Discuss the project on the community [Matrix Space](https://matrix.to/#/#helix-community:matrix.org) (make sure to join `#helix-editor:matrix.org` if you're on a client that doesn't support Matrix Spaces yet).
-
-# Credits
-
-Thanks to [@jakenvac](https://github.com/jakenvac) for designing the logo!
+Hevi is forked from [helix-editor/helix](https://github.com/helix-editor/helix) and tracks upstream Helix under MPL-2.0. See [Helix documentation](https://docs.helix-editor.com/) for core editor features, LSP setup, themes, and language configuration.
