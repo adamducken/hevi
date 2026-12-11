@@ -1232,7 +1232,7 @@ fn execute_operator_on_selection(
 
     match op {
         VimOperator::Delete => {
-            vim_yank_selection_to_register(cx.editor, reg, linewise);
+            vim_yank_selection_to_register(cx.editor, reg, linewise, op);
             let (view, doc) = current!(cx.editor);
             let sel = doc.selection(view.id).clone();
             let text = doc.text().slice(..);
@@ -1270,7 +1270,7 @@ fn execute_operator_on_selection(
             cx.editor.visual_mode = VisualMode::Char;
         }
         VimOperator::Change => {
-            vim_yank_selection_to_register(cx.editor, reg, linewise);
+            vim_yank_selection_to_register(cx.editor, reg, linewise, op);
             let (view, doc) = current!(cx.editor);
             if linewise {
                 // Vim `cc`: keep leading indentation of the first changed line, clear the rest!
@@ -1309,7 +1309,7 @@ fn execute_operator_on_selection(
             }
         }
         VimOperator::Yank => {
-            vim_yank_selection_to_register(cx.editor, reg, linewise);
+            vim_yank_selection_to_register(cx.editor, reg, linewise, op);
             let (view, doc) = current!(cx.editor);
             let text = doc.text().slice(..);
             let sel = doc
@@ -1404,7 +1404,7 @@ fn execute_operator_on_selection(
 
 /// Yank current selection to register, guaranteeing a trailing newline for linewise yanks
 /// so Vim `p`/`P` always pastes linewise even for the last line of a file.
-fn vim_yank_selection_to_register(editor: &mut Editor, reg: char, linewise: bool) {
+fn vim_yank_selection_to_register(editor: &mut Editor, reg: char, linewise: bool, op: VimOperator) {
     if reg == '_' {
         return;
     }
@@ -1423,7 +1423,12 @@ fn vim_yank_selection_to_register(editor: &mut Editor, reg: char, linewise: bool
         })
         .collect();
     let count = values.len();
-    if let Err(err) = editor.registers.write(reg, values) {
+    let result = if op == VimOperator::Yank {
+        editor.registers.write_yank(reg, values)
+    } else {
+        editor.registers.write(reg, values)
+    };
+    if let Err(err) = result {
         editor.set_error(err.to_string());
     } else if count > 0 {
         editor.set_status(format!(

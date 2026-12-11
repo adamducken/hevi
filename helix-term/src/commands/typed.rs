@@ -1154,7 +1154,7 @@ fn yank_main_selection_to_clipboard(
         return Ok(());
     }
 
-    yank_main_selection_to_register(cx.editor, '+');
+    yank_main_selection_to_register(cx.editor, '+', true);
     Ok(())
 }
 
@@ -1199,7 +1199,7 @@ fn yank_main_selection_to_primary_clipboard(
         return Ok(());
     }
 
-    yank_main_selection_to_register(cx.editor, '*');
+    yank_main_selection_to_register(cx.editor, '*', true);
     Ok(())
 }
 
@@ -2921,7 +2921,7 @@ fn yank_diagnostic(
         bail!("No diagnostics under primary selection");
     }
 
-    cx.editor.registers.write(reg, diag)?;
+    cx.editor.registers.write_yank(reg, diag)?;
     cx.editor.set_status(format!(
         "Yanked {n} diagnostic{} to register {reg}",
         if n == 1 { "" } else { "s" }

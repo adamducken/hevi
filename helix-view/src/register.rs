@@ -19,8 +19,8 @@ use crate::{
 /// * Selection indices (`#`): index number of each selection starting at 1
 /// * Selection contents (`.`)
 /// * Document path (`%`): filename of the current buffer
-/// * System clipboard (`*`)
-/// * Primary clipboard (`+`)
+/// * System clipboard (`+`)
+/// * Primary clipboard (`*`)
 pub struct Registers {
     /// The mapping of register to values.
     /// Values are stored in reverse order when inserted with `Registers::write`.
@@ -102,6 +102,20 @@ impl Registers {
                 Ok(())
             }
         }
+    }
+
+    /// Store a yank in its target register and copy it to the system clipboard.
+    pub fn write_yank(&mut self, name: char, values: Vec<String>) -> Result<()> {
+        if matches!(name, '_' | '+') {
+            return self.write(name, values);
+        }
+
+        let target = self.write(name, values.clone());
+        if name == '*' || target.is_ok() {
+            let clipboard = self.write('+', values);
+            return clipboard.and(target);
+        }
+        target
     }
 
     pub fn push(&mut self, name: char, mut value: String) -> Result<()> {

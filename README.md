@@ -9,6 +9,8 @@
 
 ## Features added on top of Helix
 
+Yank commands copy to the system clipboard and the requested editor register. Hevi detects `wl-copy`/`wl-paste` on Wayland or `xclip`/`xsel` on X11. The black-hole register (`"_`) discards yanks.
+
 ### Vim Mode (`editor.vim = true`)
 - **Verb-noun operators with pre- and post-operator counts**: `d`, `c`, `y`, `>`, `<`, `=`, `gc` (comments), `gu`, `gU`, `g~` (e.g. `dd`, `2dd`, `dw`, `d2w`, `cw`, `cc`, `ciw`, `ci"`, `da(`, `dj`, `dgg`, `dG`, `dfx`, `dt)`, `d%`, `gcc`, `D`, `C`, `Y`, `S`).
 - **True Vim single-cursor motions**: `h/j/k/l`, `w/W/e/E/b/B/ge/gE`, `0/^/$`, `gg/G`, line-local `f/F/t/T` with `;`/`,`, `%`, `{`/`}`, `H/M/L`, `*`/`#`/`n`/`N`.
@@ -27,7 +29,7 @@
   - `c` copy selected files to current dir (or copy single file to new name)
   - `r` rename (with Helix LSP `willRename`/`didRename` & buffer tracking)
   - `a` add file or directory (end with `/` for directories)
-  - `yy` / `yr` / `yn` copy full path / relative path / filename to system clipboard & default register
+  - `y` / `yy` copy full paths, `yr` copies relative paths, and `yn` copies filenames to the system clipboard and default register
   - `y` / `p` persistent file yank/paste register across explorer sessions
   - `d` delete with confirmation (uses system trash by default)
   - `o` open with system application

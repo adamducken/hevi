@@ -145,16 +145,6 @@ mod external {
 
             if binary_exists("termux-clipboard-set") && binary_exists("termux-clipboard-get") {
                 Self::Termux
-            } else if env_var_is_set("TMUX") && binary_exists("tmux") {
-                Self::Tmux
-            } else if cfg!(feature = "term")
-                && env_var_is_set("WEZTERM_UNIX_SOCKET")
-                && binary_exists("wezterm")
-            {
-                #[cfg(feature = "term")]
-                return Self::Termcode;
-                #[cfg(not(feature = "term"))]
-                return Self::None;
             } else if env_var_is_set("WAYLAND_DISPLAY")
                 && binary_exists("wl-copy")
                 && binary_exists("wl-paste")
@@ -168,6 +158,16 @@ mod external {
                 && is_exit_success("xsel", &["-o", "-b"])
             {
                 Self::XSel
+            } else if env_var_is_set("TMUX") && binary_exists("tmux") {
+                Self::Tmux
+            } else if cfg!(feature = "term")
+                && env_var_is_set("WEZTERM_UNIX_SOCKET")
+                && binary_exists("wezterm")
+            {
+                #[cfg(feature = "term")]
+                return Self::Termcode;
+                #[cfg(not(feature = "term"))]
+                return Self::None;
             } else if binary_exists("win32yank.exe") {
                 Self::Win32Yank
             } else {

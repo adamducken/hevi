@@ -147,9 +147,14 @@ impl EditorView {
             return (None, content_area);
         }
 
+        // Reserve the bottom row of `content_area` for the full-width global statusline
+        // so the Explorer sidebar sits cleanly above it (matching Neovim's `laststatus=3`).
+        let sidebar_height = content_area.height.saturating_sub(1);
+
         match cfg.position {
             ExplorerPosition::Left => {
-                let explorer_area = Rect::new(content_area.x, content_area.y, width, content_area.height);
+                let explorer_area =
+                    Rect::new(content_area.x, content_area.y, width, sidebar_height);
                 let divider_x = explorer_area.right();
                 let editor_area = Rect::new(
                     divider_x + 1,
@@ -161,9 +166,11 @@ impl EditorView {
             }
             ExplorerPosition::Right => {
                 let editor_width = content_area.width.saturating_sub(width + 1);
-                let editor_area = Rect::new(content_area.x, content_area.y, editor_width, content_area.height);
+                let editor_area =
+                    Rect::new(content_area.x, content_area.y, editor_width, content_area.height);
                 let divider_x = editor_area.right();
-                let explorer_area = Rect::new(divider_x + 1, content_area.y, width, content_area.height);
+                let explorer_area =
+                    Rect::new(divider_x + 1, content_area.y, width, sidebar_height);
                 (Some((explorer_area, divider_x)), editor_area)
             }
         }
@@ -334,15 +341,19 @@ impl EditorView {
             Self::render_diagnostics(doc, view, inner, surface, theme);
         }
 
-        let statusline_area = view
-            .area
-            .clip_top(view.area.height.saturating_sub(1))
-            .clip_bottom(1); // -1 from bottom to remove commandline
+        // Upper horizontal splits keep their own per-split statusline separator;
+        // the bottom edge is rendered once as a full-width global statusline.
+        if view.area.bottom() < viewport.bottom() {
+            let statusline_area = view
+                .area
+                .clip_top(view.area.height.saturating_sub(1))
+                .clip_bottom(1); // -1 from bottom to remove commandline
 
-        let mut context =
-            statusline::RenderContext::new(editor, doc, view, is_focused, &self.spinners);
+            let mut context =
+                statusline::RenderContext::new(editor, doc, view, is_focused, &self.spinners);
 
-        statusline::render(&mut context, statusline_area, surface);
+            statusline::render(&mut context, statusline_area, surface);
+        }
     }
 
     pub fn render_rulers(
@@ -1461,6 +1472,7 @@ impl EditorView {
                     commands::yank_main_selection_to_register(
                         cxt.editor,
                         config.mouse_yank_register,
+                        false,
                     );
                     EventResult::Consumed(None)
                 } else {
@@ -1924,6 +1936,24 @@ impl Component for EditorView {
                 cx,
                 self.explorer_focused,
             );
+        }
+
+        // Render a single full-width global statusline across the entire bottom bar
+        // (spanning underneath the Explorer sidebar as well, like Neovim `laststatus=3`).
+        if area.height >= 2 {
+            let statusline_area = Rect::new(area.x, area.bottom() - 2, area.width, 1);
+            if let Some(view) = cx.editor.tree.try_get(cx.editor.tree.focus) {
+                if let Some(doc) = cx.editor.document(view.doc) {
+                    let mut context = statusline::RenderContext::new(
+                        cx.editor,
+                        doc,
+                        view,
+                        true,
+                        &self.spinners,
+                    );
+                    statusline::render(&mut context, statusline_area, surface);
+                }
+            }
         }
 
         if config.auto_info {

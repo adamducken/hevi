@@ -775,9 +775,9 @@ pub struct ModeConfig {
 impl Default for ModeConfig {
     fn default() -> Self {
         Self {
-            normal: String::from("NOR"),
-            insert: String::from("INS"),
-            select: String::from("SEL"),
+            normal: String::from("NORMAL"),
+            insert: String::from("INSERT"),
+            select: String::from("SELECT"),
         }
     }
 }

@@ -171,9 +171,9 @@ where
     let mode_str: &str = match context.editor.mode() {
         Mode::Insert => &modenames.insert,
         Mode::Select if config.vim => match context.editor.visual_mode {
-            helix_view::editor::VisualMode::Char => "VIS",
-            helix_view::editor::VisualMode::Line => "V-LINE",
-            helix_view::editor::VisualMode::Block => "V-BLOCK",
+            helix_view::editor::VisualMode::Char => "VISUAL",
+            helix_view::editor::VisualMode::Line => "VISUAL LINE",
+            helix_view::editor::VisualMode::Block => "VISUAL BLOCK",
         },
         Mode::Select => &modenames.select,
         Mode::Normal => &modenames.normal,

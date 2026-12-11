@@ -34,7 +34,7 @@ async fn prompt_reset_anchor() -> anyhow::Result<()> {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn keymap_typable_uses_register() -> anyhow::Result<()> {
-    let mut config = Config::default();
+    let mut config = vim_test_config();
     config.keys.insert(
         helix_view::document::Mode::Normal,
         toml::from_str(r#"X = ":yank-join ,""#)?,
@@ -50,6 +50,10 @@ async fn keymap_typable_uses_register() -> anyhow::Result<()> {
             assert_eq!(
                 Some("one,two".into()),
                 app.editor.registers.first('a', &app.editor)
+            );
+            assert_eq!(
+                Some("one,two".into()),
+                app.editor.registers.first('+', &app.editor)
             );
         }),
         false,

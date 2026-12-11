@@ -842,10 +842,9 @@ impl SnacksExplorer {
 
         let joined = formatted.join("\n");
         let default_reg = editor.config().default_yank_register;
-        let _ = editor.registers.write(default_reg, vec![joined.clone()]);
-        if default_reg != '+' {
-            // Best-effort write to system clipboard (Wayland/X11/etc.)
-            let _ = editor.registers.write('+', vec![joined.clone()]);
+        if let Err(err) = editor.registers.write_yank(default_reg, vec![joined]) {
+            editor.set_error(err.to_string());
+            return;
         }
 
         let label = match mode {
@@ -1122,19 +1121,16 @@ impl SnacksExplorer {
                 }
             }
             // `y` / `yy` / `yr` / `yn`:
-            // - Visual mode `y`: yank paths to clipboard + default register + explorer register
-            // - Normal mode `yy`: copy full path(s) to clipboard + default register
-            // - Normal mode `yr`: copy relative path(s) to clipboard + default register
-            // - Normal mode `yn`: copy filename(s) to clipboard + default register
-            // - Single `y` followed by any other key: yanks to explorer register for `p` paste
+            // `y` copies full paths and fills the explorer register for file paste.
+            // In normal mode, follow with `r` or `n` to copy relative paths or names.
             (KeyCode::Char('y'), KeyModifiers::NONE) => {
                 let copy_targets = self.path_copy_targets();
                 let file_targets = self.action_targets();
                 if !file_targets.is_empty() {
                     cx.editor.explorer_register = file_targets;
                 }
+                self.copy_paths_to_registers(cx.editor, &copy_targets, PathCopyMode::Absolute);
                 if self.visual_anchor.is_some() {
-                    self.copy_paths_to_registers(cx.editor, &copy_targets, PathCopyMode::Absolute);
                     self.visual_anchor = None;
                     self.selected.clear();
                 } else if !copy_targets.is_empty() {
@@ -1161,6 +1157,25 @@ impl SnacksExplorer {
                         Err(err) => cx.editor.set_error(format!("Failed to open: {err}")),
                     }
                 }
+            }
+
+            // `:`: Open Hevi command mode (e.g. `:q`, `:q!`, `:qa`, `:wq`, `:e`, `:theme`, ...)
+            (KeyCode::Char(':'), KeyModifiers::NONE | KeyModifiers::SHIFT) => {
+                return (
+                    EventResult::Consumed(Some(Self::run_editor_command(
+                        crate::commands::MappableCommand::command_mode,
+                    ))),
+                    false,
+                );
+            }
+            // `<C-z>`: Suspend Hevi
+            (KeyCode::Char('z'), KeyModifiers::CONTROL) => {
+                return (
+                    EventResult::Consumed(Some(Self::run_editor_command(
+                        crate::commands::MappableCommand::suspend,
+                    ))),
+                    false,
+                );
             }
 
             // --- Quick Actions ---
@@ -1216,7 +1231,6 @@ impl SnacksExplorer {
         if let PendingPrefix::Y(paths) = prefix {
             match (key.code, key.modifiers) {
                 (KeyCode::Char('y'), KeyModifiers::NONE) => {
-                    self.copy_paths_to_registers(cx.editor, &paths, PathCopyMode::Absolute);
                     self.selected.clear();
                     self.visual_anchor = None;
                     return (EventResult::Consumed(None), false);
@@ -1237,18 +1251,8 @@ impl SnacksExplorer {
                     return (EventResult::Consumed(None), false);
                 }
                 _ => {
-                    // Single `y` followed by another key (e.g. `y` then `j` then `p`):
-                    // finalize explorer-register yank and execute the next key immediately!
-                    let count = cx.editor.explorer_register.len();
                     self.selected.clear();
                     self.visual_anchor = None;
-                    if count > 0 {
-                        cx.editor.set_status(format!(
-                            "Yanked {} item{} to explorer register",
-                            count,
-                            if count == 1 { "" } else { "s" }
-                        ));
-                    }
                     return self.handle_key(key, cx);
                 }
             }
@@ -1287,6 +1291,94 @@ impl SnacksExplorer {
             (PendingPrefix::Leader, KeyCode::Char('e')) => {
                 self.close();
                 return (EventResult::Consumed(None), true);
+            }
+            (PendingPrefix::Leader, KeyCode::Char('?')) => {
+                return (
+                    EventResult::Consumed(Some(Self::run_editor_command(
+                        crate::commands::MappableCommand::command_palette,
+                    ))),
+                    false,
+                );
+            }
+            (PendingPrefix::Leader, KeyCode::Char('f')) => {
+                return (
+                    EventResult::Consumed(Some(Self::run_editor_command(
+                        crate::commands::MappableCommand::file_picker,
+                    ))),
+                    true,
+                );
+            }
+            (PendingPrefix::Leader, KeyCode::Char('F')) => {
+                return (
+                    EventResult::Consumed(Some(Self::run_editor_command(
+                        crate::commands::MappableCommand::file_picker_in_current_directory,
+                    ))),
+                    true,
+                );
+            }
+            (PendingPrefix::Leader, KeyCode::Char('b')) => {
+                return (
+                    EventResult::Consumed(Some(Self::run_editor_command(
+                        crate::commands::MappableCommand::buffer_picker,
+                    ))),
+                    true,
+                );
+            }
+            (PendingPrefix::Leader, KeyCode::Char('j')) => {
+                return (
+                    EventResult::Consumed(Some(Self::run_editor_command(
+                        crate::commands::MappableCommand::jumplist_picker,
+                    ))),
+                    true,
+                );
+            }
+            (PendingPrefix::Leader, KeyCode::Char('g')) => {
+                return (
+                    EventResult::Consumed(Some(Self::run_editor_command(
+                        crate::commands::MappableCommand::changed_file_picker,
+                    ))),
+                    true,
+                );
+            }
+            (PendingPrefix::Leader, KeyCode::Char('d')) => {
+                return (
+                    EventResult::Consumed(Some(Self::run_editor_command(
+                        crate::commands::MappableCommand::diagnostics_picker,
+                    ))),
+                    true,
+                );
+            }
+            (PendingPrefix::Leader, KeyCode::Char('D')) => {
+                return (
+                    EventResult::Consumed(Some(Self::run_editor_command(
+                        crate::commands::MappableCommand::workspace_diagnostics_picker,
+                    ))),
+                    true,
+                );
+            }
+            (PendingPrefix::Leader, KeyCode::Char('s')) => {
+                return (
+                    EventResult::Consumed(Some(Self::run_editor_command(
+                        crate::commands::MappableCommand::lsp_or_syntax_symbol_picker,
+                    ))),
+                    true,
+                );
+            }
+            (PendingPrefix::Leader, KeyCode::Char('S')) => {
+                return (
+                    EventResult::Consumed(Some(Self::run_editor_command(
+                        crate::commands::MappableCommand::lsp_or_syntax_workspace_symbol_picker,
+                    ))),
+                    true,
+                );
+            }
+            (PendingPrefix::Leader, KeyCode::Char('\'')) => {
+                return (
+                    EventResult::Consumed(Some(Self::run_editor_command(
+                        crate::commands::MappableCommand::last_picker,
+                    ))),
+                    true,
+                );
             }
             (PendingPrefix::NextBracket, KeyCode::Char('g')) => {
                 self.jump_matching(true, |s, e| s.git_statuses.contains_key(&e.path));
@@ -1854,6 +1946,23 @@ impl SnacksExplorer {
         }))
     }
 
+    fn run_editor_command(cmd: crate::commands::MappableCommand) -> Callback {
+        Box::new(move |compositor, cx| {
+            let mut cmd_cx = crate::commands::Context {
+                register: None,
+                count: None,
+                editor: cx.editor,
+                callback: Vec::new(),
+                on_next_key_callback: None,
+                jobs: cx.jobs,
+            };
+            cmd.execute(&mut cmd_cx);
+            for c in cmd_cx.callback {
+                c(compositor, cx);
+            }
+        })
+    }
+
     fn show_help_popup(&self) -> Callback {
         Box::new(|compositor, _cx| {
             let help = "\
@@ -1884,7 +1993,9 @@ Selection & File Operations:
   o                Open with system application
 
 Quick Actions & Jumps:
+  :                Open command mode (:q, :wq, :qa, :e, ...)
   <space>/         Grep in current directory
+  <space>f / b / ? File picker / buffers / command palette
   C-t / C-c        Open terminal / cd to dir
   P                Toggle live preview
   ]g / [g          Next / prev git change
@@ -1950,19 +2061,25 @@ Quick Actions & Jumps:
         theme: &Theme,
         focused: bool,
     ) {
-        let border_style = if self.input_focused {
+        // Keep the top search bar border visibly outlined whether or not the
+        // Explorer sidebar has focus (matching Snacks.nvim), using only `fg` so
+        // the border sits cleanly on `ui.background` without a tinted halo.
+        let border_fg = if self.input_focused && focused {
             theme
-                .try_get("ui.window.focus")
-                .or_else(|| theme.try_get("keyword"))
-                .unwrap_or_else(|| Style::default().fg(Color::LightBlue))
-        } else if focused {
-            theme
-                .try_get("ui.popup.info")
-                .or_else(|| theme.try_get("ui.text.focus"))
-                .unwrap_or_else(|| Style::default().fg(Color::Blue))
+                .try_get_exact("ui.window.focus")
+                .and_then(|s| s.fg)
+                .or_else(|| theme.try_get("keyword").and_then(|s| s.fg))
+                .unwrap_or(Color::LightBlue)
         } else {
-            theme.get("ui.window")
+            theme
+                .try_get_exact("ui.background.separator")
+                .and_then(|s| s.fg)
+                .or_else(|| theme.try_get("ui.popup.info").and_then(|s| s.fg))
+                .or_else(|| theme.try_get("ui.text.focus").and_then(|s| s.fg))
+                .or_else(|| theme.try_get("ui.text").and_then(|s| s.fg))
+                .unwrap_or(Color::Blue)
         };
+        let border_style = Style::default().fg(border_fg);
 
         let title = if self.visual_anchor.is_some() {
             " Explorer [VIS] ".to_string()
@@ -1972,11 +2089,8 @@ Quick Actions & Jumps:
             " Explorer ".to_string()
         };
 
-        let title_style = if focused {
-            theme.get("ui.text").add_modifier(Modifier::BOLD)
-        } else {
-            theme.get("ui.text.inactive")
-        };
+        // Keep `Explorer` title styling consistent whether focused or not (matching Snacks.nvim)
+        let title_style = theme.get("ui.text").add_modifier(Modifier::BOLD);
 
         let block = Block::default()
             .borders(Borders::ALL)
@@ -1996,15 +2110,11 @@ Quick Actions & Jumps:
             return;
         }
 
-        // Left `>` prompt glyph (matching screenshot)
-        let prompt_style = if self.input_focused || focused {
-            theme
-                .try_get("special")
-                .or_else(|| theme.try_get("keyword"))
-                .unwrap_or_else(|| Style::default().fg(Color::LightMagenta))
-        } else {
-            theme.get("ui.linenr")
-        };
+        // Left `>` prompt glyph (stays consistent whether focused or not, matching Snacks.nvim)
+        let prompt_style = theme
+            .try_get("special")
+            .or_else(|| theme.try_get("keyword"))
+            .unwrap_or_else(|| Style::default().fg(Color::LightMagenta));
         surface.set_stringn(inner.x, inner.y, "> ", 2, prompt_style);
 
         // Right-aligned match counter e.g. "7/7"
@@ -2766,3 +2876,123 @@ fn schedule_explorer_refresh_and_clear_selection(cx: &mut Context) {
 
 /// Suppress unused import warnings when Event isn't referenced directly.
 const _: Option<Event> = None;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn theme_from_toml(src: &str) -> Theme {
+        let value: toml::Value = toml::from_str(src).expect("valid theme toml");
+        Theme::from(value)
+    }
+
+    #[test]
+    fn input_box_border_stays_visible_when_unfocused() {
+        // Mirrors catppuccin_mocha_nvim: ui.window matches ui.background.bg (crust),
+        // while ui.background.separator defines the visible lavender border.
+        let theme = theme_from_toml(
+            r##"
+            "ui.background" = { fg = "text", bg = "crust" }
+            "ui.background.separator" = { fg = "lavender" }
+            "ui.popup" = { fg = "text", bg = "mantle" }
+            "ui.window" = { fg = "crust" }
+            "ui.text" = "text"
+            "ui.text.inactive" = { fg = "overlay1" }
+            "ui.linenr" = { fg = "surface1" }
+            "special" = { fg = "pink" }
+            "keyword" = { fg = "mauve" }
+
+            [palette]
+            crust = "#11111b"
+            mantle = "#181825"
+            surface1 = "#45475a"
+            text = "#cdd6f4"
+            overlay1 = "#7f849c"
+            lavender = "#b4befe"
+            pink = "#f5c2e7"
+            mauve = "#cba6f7"
+            "##,
+        );
+
+        let mut explorer = SnacksExplorer::new();
+        let area = Rect::new(0, 0, 30, 3);
+        let bg_style = theme.get("ui.background");
+
+        let mut focused_surface = Surface::empty(area);
+        focused_surface.set_style(area, bg_style);
+        explorer.render_input_box(area, &mut focused_surface, &theme, true);
+
+        let mut unfocused_surface = Surface::empty(area);
+        unfocused_surface.set_style(area, bg_style);
+        explorer.render_input_box(area, &mut unfocused_surface, &theme, false);
+
+        let expected_fg = Color::Rgb(0xb4, 0xbe, 0xfe);
+        let expected_bg = Color::Rgb(0x11, 0x11, 0x1b);
+        let expected_title_fg = Color::Rgb(0xcd, 0xd6, 0xf4);
+        let expected_prompt_fg = Color::Rgb(0xf5, 0xc2, 0xe7);
+        // " Explorer " is 10 cols wide centered in 30 cols -> starts at x=10, 'E' at x=11.
+        let title_e_x = (area.width - " Explorer ".len() as u16) / 2 + 1;
+
+        for (label, surf) in [("focused", &focused_surface), ("unfocused", &unfocused_surface)] {
+            let corner = &surf[(0, 0)];
+            assert_eq!(corner.symbol.as_str(), "╭", "{label}: expected rounded top-left border");
+            assert_eq!(corner.fg, expected_fg, "{label}: border fg should stay visible");
+            assert_eq!(corner.bg, expected_bg, "{label}: border should preserve sidebar bg");
+
+            let title_cell = &surf[(title_e_x, 0)];
+            assert_eq!(title_cell.symbol.as_str(), "E", "{label}: expected Explorer title");
+            assert_eq!(title_cell.fg, expected_title_fg, "{label}: title fg should not dim");
+            assert!(
+                title_cell.modifier.contains(Modifier::BOLD),
+                "{label}: title modifier should stay consistent"
+            );
+
+            let prompt_cell = &surf[(1, 1)];
+            assert_eq!(prompt_cell.symbol.as_str(), ">", "{label}: expected > prompt");
+            assert_eq!(prompt_cell.fg, expected_prompt_fg, "{label}: > fg should not dim");
+        }
+
+        // Typing in the search input should highlight with `keyword` rather than falling
+        // back from `ui.window.focus` to dark `ui.window`.
+        explorer.input_focused = true;
+        let mut input_surface = Surface::empty(area);
+        input_surface.set_style(area, bg_style);
+        explorer.render_input_box(area, &mut input_surface, &theme, true);
+        assert_eq!(input_surface[(0, 0)].fg, Color::Rgb(0xcb, 0xa6, 0xf7));
+        assert_eq!(input_surface[(0, 0)].bg, expected_bg);
+
+        // If explorer loses focus while input_focused was still set, keep normal border fg.
+        let mut blurred_input_surface = Surface::empty(area);
+        blurred_input_surface.set_style(area, bg_style);
+        explorer.render_input_box(area, &mut blurred_input_surface, &theme, false);
+        assert_eq!(blurred_input_surface[(0, 0)].fg, expected_fg);
+    }
+
+    #[test]
+    fn input_box_border_falls_back_cleanly_without_separator_scope() {
+        // Mirrors stock catppuccin_mocha: no ui.background.separator, dark ui.window.
+        let theme = theme_from_toml(
+            r##"
+            "ui.background" = { fg = "text", bg = "base" }
+            "ui.popup" = { fg = "text", bg = "surface0" }
+            "ui.window" = { fg = "crust" }
+            "ui.text" = "text"
+
+            [palette]
+            crust = "#11111b"
+            base = "#1e1e2e"
+            surface0 = "#313244"
+            text = "#cdd6f4"
+            "##,
+        );
+
+        let explorer = SnacksExplorer::new();
+        let area = Rect::new(0, 0, 30, 3);
+        let mut surface = Surface::empty(area);
+        surface.set_style(area, theme.get("ui.background"));
+        explorer.render_input_box(area, &mut surface, &theme, false);
+
+        assert_eq!(surface[(0, 0)].fg, Color::Rgb(0xcd, 0xd6, 0xf4));
+        assert_eq!(surface[(0, 0)].bg, Color::Rgb(0x1e, 0x1e, 0x2e));
+    }
+}

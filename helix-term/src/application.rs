@@ -386,6 +386,11 @@ impl Application {
         &mut self.compositor
     }
 
+    #[cfg(feature = "integration")]
+    pub fn rendered_buffer(&self) -> &tui::buffer::Buffer {
+        self.terminal.backend().buffer()
+    }
+
     pub fn handle_config_events(&mut self, config_event: ConfigEvent) {
         let old_editor_config = self.editor.config();
 

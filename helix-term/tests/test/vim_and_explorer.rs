@@ -232,6 +232,89 @@ async fn vim_yank_and_linewise_charwise_paste() -> anyhow::Result<()> {
     Ok(())
 }
 
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn yank_copies_to_clipboard_provider() -> anyhow::Result<()> {
+    let clipboard = tempfile::NamedTempFile::new()?;
+    let path = clipboard.path();
+    let provider: helix_view::clipboard::ClipboardProvider =
+        serde_json::from_value(serde_json::json!({
+            "custom": {
+                "yank": { "command": "cat", "args": [path] },
+                "paste": { "command": "sh", "args": ["-c", "cat > \"$1\"", "sh", path] }
+            }
+        }))?;
+    let mut config = vim_test_config();
+    config.editor.clipboard_provider = provider.clone();
+    let mut app = AppBuilder::new()
+        .with_raw_config(config)
+        .with_input_text("#[f|]#oo bar\nsecond\n")
+        .build()?;
+
+    let line = |app: &Application| {
+        assert_eq!(fs::read_to_string(path).unwrap(), "foo bar\n");
+        assert_eq!(
+            app.editor.registers.first('"', &app.editor).as_deref(),
+            Some("foo bar\n")
+        );
+    };
+    let line_end = |_: &Application| {
+        assert_eq!(fs::read_to_string(path).unwrap(), "foo bar");
+    };
+    let visual = |_: &Application| {
+        assert_eq!(fs::read_to_string(path).unwrap(), "fo");
+    };
+    let named = |app: &Application| {
+        assert_eq!(fs::read_to_string(path).unwrap(), "foo");
+        assert_eq!(
+            app.editor.registers.first('a', &app.editor).as_deref(),
+            Some("foo")
+        );
+    };
+    test_key_sequences(
+        &mut app,
+        vec![
+            (Some("yy"), Some(&line)),
+            (Some("Y"), Some(&line_end)),
+            (Some("vly"), Some(&visual)),
+            (Some("\"ayiw"), Some(&named)),
+            (Some("j\"_yy"), Some(&named)),
+            (Some("dd"), Some(&named)),
+        ],
+        false,
+    )
+    .await?;
+
+    let mut config = test_config();
+    config.editor.clipboard_provider = provider.clone();
+    let mut app = AppBuilder::new()
+        .with_raw_config(config)
+        .with_input_text("#[helix|]#\n")
+        .build()?;
+    test_key_sequence(
+        &mut app,
+        Some("y"),
+        Some(&|_| assert_eq!(fs::read_to_string(path).unwrap(), "helix")),
+        false,
+    )
+    .await?;
+
+    let dir = TempDir::new()?;
+    let root = dir.path().canonicalize()?;
+    let file = root.join("file.txt");
+    fs::write(&file, "")?;
+    let mut config = vim_test_config();
+    config.editor.clipboard_provider = provider;
+    let mut app = app_for_dir(&root, config)?;
+    test_key_sequence(
+        &mut app,
+        Some("y"),
+        Some(&|_| assert_eq!(fs::read_to_string(path).unwrap(), file.to_string_lossy())),
+        false,
+    )
+    .await
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn vim_find_till_repeat_and_brackets() -> anyhow::Result<()> {
     // `f` + `;` + `x`
@@ -601,6 +684,242 @@ async fn explorer_input_jj_exit_and_yy_copy_paste_paths() -> anyhow::Result<()> 
                     let doc = doc!(app.editor);
                     assert_eq!(doc.text().to_string().trim(), alpha_expected);
                 }),
+            ),
+        ],
+        false,
+    )
+    .await?;
+
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn explorer_command_mode_and_quit() -> anyhow::Result<()> {
+    let tmp = TempDir::new()?;
+    let root = tmp.path().canonicalize()?;
+    fs::write(root.join("note.txt"), "hello\n")?;
+
+    // 1. From focused Explorer: `:` + `<esc>` cancels cleanly without losing explorer focus,
+    //    `:vim-disable` / `:vim-enable` run commands directly, and `:q` exits Hevi!
+    let mut app1 = app_for_dir(&root, vim_test_config())?;
+    test_key_sequences(
+        &mut app1,
+        vec![
+            (
+                Some(":<esc>:vim-disable<ret>"),
+                Some(&|app: &Application| {
+                    assert!(!app.editor.config().vim);
+                }),
+            ),
+            (
+                Some(":vim-enable<ret>"),
+                Some(&|app: &Application| {
+                    assert!(app.editor.config().vim);
+                }),
+            ),
+            (Some(":q<ret>"), None),
+        ],
+        true,
+    )
+    .await?;
+
+    // 2. Open `note.txt`, modify it, switch focus back to Explorer (`<C-h>`), verify `:q`
+    //    respects unsaved-buffer check, then `:wq` saves and exits cleanly from Explorer!
+    let mut app2 = app_for_dir(&root, vim_test_config())?;
+    test_key_sequences(
+        &mut app2,
+        vec![
+            // Entries: [0]=root, [1]=note.txt (initial cursor). Open, insert text, refocus explorer.
+            (
+                Some("<ret>iupdated <esc><C-h>:q<ret>"),
+                Some(&|app: &Application| {
+                    assert!(
+                        !app.editor.should_close(),
+                        ":q should refuse to exit with unsaved buffer"
+                    );
+                    assert!(app.editor.status_msg.is_some());
+                }),
+            ),
+            (Some(":wq<ret>"), None),
+        ],
+        true,
+    )
+    .await?;
+    assert_eq!(fs::read_to_string(root.join("note.txt"))?, "updated hello\n");
+
+    // 3. Modify `note.txt`, switch focus back to Explorer (`<C-h>`), `:q!` force-exits!
+    let mut app3 = app_for_dir(&root, vim_test_config())?;
+    test_key_sequence(&mut app3, Some("<ret>idiscard <esc><C-h>:q!<ret>"), None, true).await?;
+    assert_eq!(fs::read_to_string(root.join("note.txt"))?, "updated hello\n");
+
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn global_full_width_statusline_and_full_mode_names() -> anyhow::Result<()> {
+    let tmp = TempDir::new()?;
+    let root = tmp.path().canonicalize()?;
+    fs::write(root.join("demo.txt"), "first line\nsecond line\n")?;
+
+    let mut app = app_for_dir(&root, vim_test_config())?;
+
+    let statusline_text = |app: &Application| -> String {
+        let buf = app.rendered_buffer();
+        let y = buf.area.bottom() - 2;
+        (buf.area.left()..buf.area.right())
+            .map(|x| buf[(x, y)].symbol.as_str())
+            .collect()
+    };
+
+    // 1. Explorer open & focused: statusline starts at col 0 with full " NORMAL "
+    //    and spans across the full terminal width (right edge shows position).
+    test_key_sequences(
+        &mut app,
+        vec![
+            (
+                Some("j"),
+                Some(&|app: &Application| {
+                    let row = statusline_text(app);
+                    assert!(
+                        row.starts_with(" NORMAL "),
+                        "statusline should start at col 0 under explorer with NORMAL, got: {:?}",
+                        &row[..row.len().min(40)]
+                    );
+                }),
+            ),
+            // 2. Open `demo.txt` (explorer stays open on left, editor focused):
+            //    verify INSERT, VISUAL, VISUAL LINE, VISUAL BLOCK full mode names at col 0!
+            (
+                Some("<ret>i"),
+                Some(&|app: &Application| {
+                    let row = statusline_text(app);
+                    assert!(
+                        row.starts_with(" INSERT "),
+                        "expected INSERT at col 0, got: {:?}",
+                        &row[..row.len().min(40)]
+                    );
+                }),
+            ),
+            (
+                Some("<esc>v"),
+                Some(&|app: &Application| {
+                    let row = statusline_text(app);
+                    assert!(
+                        row.starts_with(" VISUAL "),
+                        "expected VISUAL at col 0, got: {:?}",
+                        &row[..row.len().min(40)]
+                    );
+                }),
+            ),
+            (
+                Some("<esc>V"),
+                Some(&|app: &Application| {
+                    let row = statusline_text(app);
+                    assert!(
+                        row.starts_with(" VISUAL LINE "),
+                        "expected VISUAL LINE at col 0, got: {:?}",
+                        &row[..row.len().min(40)]
+                    );
+                }),
+            ),
+            (
+                Some("<esc><C-v>"),
+                Some(&|app: &Application| {
+                    let row = statusline_text(app);
+                    assert!(
+                        row.starts_with(" VISUAL BLOCK "),
+                        "expected VISUAL BLOCK at col 0, got: {:?}",
+                        &row[..row.len().min(40)]
+                    );
+                }),
+            ),
+            // 3. Back to normal mode, close explorer (`<space>e`), still full-width NORMAL
+            (
+                Some("<esc><space>e"),
+                Some(&|app: &Application| {
+                    let row = statusline_text(app);
+                    assert!(
+                        row.starts_with(" NORMAL "),
+                        "expected NORMAL after closing explorer, got: {:?}",
+                        &row[..row.len().min(40)]
+                    );
+                }),
+            ),
+        ],
+        false,
+    )
+    .await?;
+
+    // Verify explorer height ended cleanly above the global statusline when open
+    let mut app2 = app_for_dir(&root, vim_test_config())?;
+    test_key_sequence(&mut app2, Some("j"), None, false).await?;
+    let statusline_y = app2.rendered_buffer().area.bottom() - 2;
+    let explorer_bottom = app2
+        .compositor_mut()
+        .find::<EditorView>()
+        .unwrap()
+        .explorer
+        .last_area()
+        .bottom();
+    assert_eq!(
+        explorer_bottom, statusline_y,
+        "explorer sidebar should end cleanly above the global statusline"
+    );
+
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn vim_shift_h_and_shift_l_switch_buffers_left_and_right() -> anyhow::Result<()> {
+    let tmp = TempDir::new()?;
+    let root = tmp.path().canonicalize()?;
+    let a = root.join("a.txt");
+    let b = root.join("b.txt");
+    let c = root.join("c.txt");
+    fs::write(&a, "buf A\n")?;
+    fs::write(&b, "buf B\n")?;
+    fs::write(&c, "buf C\n")?;
+
+    let mut args = Args::default();
+    args.files.insert(a.clone(), vec![helix_core::Position::default()]);
+    args.files.insert(b.clone(), vec![helix_core::Position::default()]);
+    args.files.insert(c.clone(), vec![helix_core::Position::default()]);
+    let mut app = Application::new(
+        args,
+        vim_test_config(),
+        test_syntax_loader(None),
+        WorkspaceTrust::fully_trusted(),
+    )?;
+
+    // Opens on `a.txt` (first buffer in order [a, b, c]).
+    // `L` (Shift+l) moves right: a -> b -> c -> a (wraps).
+    // `H` (Shift+h) moves left:  a -> c -> b -> a (wraps).
+    test_key_sequences(
+        &mut app,
+        vec![
+            (
+                Some("L"),
+                Some(&|app: &Application| assert_eq!(doc!(app.editor).text().to_string(), "buf B\n")),
+            ),
+            (
+                Some("L"),
+                Some(&|app: &Application| assert_eq!(doc!(app.editor).text().to_string(), "buf C\n")),
+            ),
+            (
+                Some("L"),
+                Some(&|app: &Application| assert_eq!(doc!(app.editor).text().to_string(), "buf A\n")),
+            ),
+            (
+                Some("H"),
+                Some(&|app: &Application| assert_eq!(doc!(app.editor).text().to_string(), "buf C\n")),
+            ),
+            (
+                Some("H"),
+                Some(&|app: &Application| assert_eq!(doc!(app.editor).text().to_string(), "buf B\n")),
+            ),
+            (
+                Some("H"),
+                Some(&|app: &Application| assert_eq!(doc!(app.editor).text().to_string(), "buf A\n")),
             ),
         ],
         false,

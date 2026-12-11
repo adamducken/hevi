@@ -33,9 +33,10 @@ pub fn default() -> HashMap<Mode, KeyTrie> {
         "%" => vim_match_brackets,
         "{" => vim_goto_prev_paragraph,
         "}" => vim_goto_next_paragraph,
-        "H" => vim_goto_window_top,
+        // Buffer switching (LazyVim-style: Shift+h = left/prev buffer, Shift+l = right/next buffer)
+        "H" => goto_previous_buffer,
         "M" => vim_goto_window_center,
-        "L" => vim_goto_window_bottom,
+        "L" => goto_next_buffer,
 
         // Character find / till on current line
         "f" => vim_find_next_char,
@@ -314,6 +315,8 @@ pub fn default() -> HashMap<Mode, KeyTrie> {
         "V" => vim_visual_line_mode,
         "C-v" => vim_visual_block_mode,
         "esc" => vim_normal_mode,
+        "H" => vim_goto_window_top,
+        "L" => vim_goto_window_bottom,
 
         // Text objects in Visual mode (`viw`, `va"`, `vi{`, etc.)
         "i" => vim_visual_textobject_inner,

@@ -4958,7 +4958,7 @@ fn yank_impl(editor: &mut Editor, register: char) {
         .collect();
     let selections = values.len();
 
-    match editor.registers.write(register, values) {
+    match editor.registers.write_yank(register, values) {
         Ok(_) => editor.set_status(format!(
             "yanked {selections} selection{} to register {register}",
             if selections == 1 { "" } else { "s" }
@@ -4983,7 +4983,7 @@ fn yank_joined_impl(editor: &mut Editor, separator: &str, register: char) {
             acc
         });
 
-    match editor.registers.write(register, vec![joined]) {
+    match editor.registers.write_yank(register, vec![joined]) {
         Ok(_) => editor.set_status(format!(
             "joined and yanked {selections} selection{} to register {register}",
             if selections == 1 { "" } else { "s" }
@@ -5015,25 +5015,34 @@ fn yank_joined_to_primary_clipboard(cx: &mut Context) {
     exit_select_mode(cx);
 }
 
-pub(crate) fn yank_main_selection_to_register(editor: &mut Editor, register: char) {
+pub(crate) fn yank_main_selection_to_register(
+    editor: &mut Editor,
+    register: char,
+    copy_to_clipboard: bool,
+) {
     let (view, doc) = current!(editor);
     let text = doc.text().slice(..);
 
-    let selection = doc.selection(view.id).primary().fragment(text).to_string();
+    let values = vec![doc.selection(view.id).primary().fragment(text).to_string()];
 
-    match editor.registers.write(register, vec![selection]) {
+    let result = if copy_to_clipboard {
+        editor.registers.write_yank(register, values)
+    } else {
+        editor.registers.write(register, values)
+    };
+    match result {
         Ok(_) => editor.set_status(format!("yanked primary selection to register {register}",)),
         Err(err) => editor.set_error(err.to_string()),
     }
 }
 
 fn yank_main_selection_to_clipboard(cx: &mut Context) {
-    yank_main_selection_to_register(cx.editor, '+');
+    yank_main_selection_to_register(cx.editor, '+', true);
     exit_select_mode(cx);
 }
 
 fn yank_main_selection_to_primary_clipboard(cx: &mut Context) {
-    yank_main_selection_to_register(cx.editor, '*');
+    yank_main_selection_to_register(cx.editor, '*', true);
     exit_select_mode(cx);
 }
 
