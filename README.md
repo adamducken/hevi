@@ -19,7 +19,7 @@ Yank commands copy to the system clipboard and the requested editor register. He
 - **Runtime toggle**: `:vim-enable`, `:vim-disable`, `:vim-toggle` (aliases `:evil-enable`, `:evil-disable`, `:evil-toggle`), or set `vim = false` (alias `evil = false`) under `[editor]` to fall back to stock Helix bindings.
 
 ### Docked Snacks-style File Explorer (`[editor.explorer]`)
-- **Left sidebar layout** with a rounded `Explorer` fuzzy filter box (`>` prompt + `N/M` match counter), box-drawing tree lines, Nerd Font file/folder icons, full-row cursor highlight with left accent bar, live git status & LSP diagnostics badges (aggregated up to parent directories), and mouse click/scroll support.
+- **Left sidebar layout** with a rounded `Explorer` fuzzy filter box (`>` prompt + `N/M` match counter), Snacks-style box-drawing tree lines (`│ `, `├╴`, `└╴`), full LazyVim `mini.icons` + `snacks.nvim` Nerd Font v3 file/directory icon pack with theme-aware colors, full-row cursor highlight with left accent bar, live git status & LSP diagnostics badges (aggregated up to parent directories), and mouse click/scroll support.
 - **Opens automatically** when launching `hevi <dir>` or running `:open <dir>` (`replace-netrw = true`).
 - **Commands & triggers**: `<Space>e` (toggle sidebar), `<Space>E` (toggle at current buffer dir), `<Space>.` / `:explorer-reveal` (reveal current file), `<C-h>` / `<C-l>` (switch focus between Explorer and editor splits).
 - **Navigation**: `j`/`k`, `gg`/`G`, `<C-d>`/`<C-u>`, `<CR>`/`l` (open file or toggle dir), `<S-CR>`/`<C-v>` (vsplit), `<C-s>` (hsplit), `h` (close dir or jump to parent), `<BS>` (up one dir), `.` (focus dir as root), `H` (toggle hidden), `I` (toggle gitignored), `Z` (close all dirs), `u` (refresh), `/` or `i` (fuzzy filter — press `jj` or `<Esc>` to return to normal list navigation), `q` (close), `?` (help popup).
@@ -55,6 +55,9 @@ replace-netrw = true
 auto-close = false
 follow-file = true
 icons = true
+# Optional uniform directory icon overrides (e.g. Yazi-style folders):
+# dir-icon = ""
+# dir-open-icon = ""
 ```
 
 ---

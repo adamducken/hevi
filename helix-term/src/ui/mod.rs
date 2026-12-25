@@ -2,6 +2,7 @@ mod completion;
 mod document;
 pub(crate) mod editor;
 pub mod explorer;
+pub mod icons;
 mod info;
 pub mod lsp;
 mod markdown;

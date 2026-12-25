@@ -22,13 +22,14 @@ use std::{
 use helix_core::{
     diagnostic::Severity,
     fuzzy::MATCHER,
+    syntax::Loader as SyntaxLoader,
     text_annotations::TextAnnotations,
     unicode::width::UnicodeWidthStr,
     Position, Uri,
 };
 use helix_stdx::path::canonicalize;
 use helix_view::{
-    editor::{Action, ExplorerPosition},
+    editor::{Action, ExplorerPosition, SnacksExplorerConfig},
     graphics::{Color, CursorKind, Modifier, Rect, Style},
     input::{KeyEvent, MouseButton, MouseEvent, MouseEventKind},
     keyboard::{KeyCode, KeyModifiers},
@@ -50,6 +51,7 @@ use crate::{
     ui::{
         self,
         document::render_document,
+        icons,
         text_decorations::DecorationManager,
         EditorView, Popup, Prompt, PromptEvent, Text,
     },
@@ -61,22 +63,38 @@ pub enum GitStatus {
     Ignored = 0,
     Untracked = 1,
     Added = 2,
-    Renamed = 3,
-    Modified = 4,
-    Deleted = 5,
-    Conflict = 6,
+    Staged = 3,
+    Renamed = 4,
+    Modified = 5,
+    Deleted = 6,
+    Conflict = 7,
 }
 
 impl GitStatus {
-    fn badge(self) -> &'static str {
-        match self {
-            Self::Ignored => "!",
-            Self::Untracked => "?",
-            Self::Added => "A",
-            Self::Renamed => "R",
-            Self::Modified => "M",
-            Self::Deleted => "D",
-            Self::Conflict => "U",
+    fn badge(self, icons: bool) -> &'static str {
+        if icons {
+            // Matches `snacks.nvim` picker `icons.git`
+            match self {
+                Self::Ignored => "",
+                Self::Untracked => "?",
+                Self::Added => "",
+                Self::Staged => "●",
+                Self::Renamed => "",
+                Self::Modified => "○",
+                Self::Deleted => "",
+                Self::Conflict => "",
+            }
+        } else {
+            match self {
+                Self::Ignored => "!",
+                Self::Untracked => "?",
+                Self::Added => "A",
+                Self::Staged => "S",
+                Self::Renamed => "R",
+                Self::Modified => "M",
+                Self::Deleted => "D",
+                Self::Conflict => "U",
+            }
         }
     }
 
@@ -88,8 +106,13 @@ impl GitStatus {
             Self::Untracked | Self::Added => theme
                 .try_get("diff.plus")
                 .unwrap_or_else(|| Style::default().fg(Color::Green)),
+            Self::Staged => theme
+                .try_get("hint")
+                .or_else(|| theme.try_get("diff.plus"))
+                .unwrap_or_else(|| Style::default().fg(Color::Cyan)),
             Self::Modified | Self::Renamed => theme
-                .try_get("diff.delta")
+                .try_get("warning")
+                .or_else(|| theme.try_get("diff.delta"))
                 .unwrap_or_else(|| Style::default().fg(Color::Yellow)),
             Self::Deleted => theme
                 .try_get("diff.minus")
@@ -121,7 +144,7 @@ pub struct ExplorerEntry {
 /// Cached syntax-highlighted preview for `P` preview toggle.
 enum ExplorerPreview {
     Document(Box<Document>),
-    Directory(Vec<(String, bool)>),
+    Directory(Vec<(PathBuf, String, bool)>),
     Binary,
     LargeFile,
     Error(String),
@@ -457,10 +480,11 @@ impl SnacksExplorer {
                 }
                 ('?', '?') => GitStatus::Untracked,
                 ('U', _) | (_, 'U') | ('A', 'A') | ('D', 'D') => GitStatus::Conflict,
-                ('D', _) | (_, 'D') => GitStatus::Deleted,
-                ('R', _) | (_, 'R') => GitStatus::Renamed,
-                ('M', _) | (_, 'M') => GitStatus::Modified,
-                ('A', _) => GitStatus::Added,
+                ('M' | 'A' | 'D' | 'R' | 'C', ' ') => GitStatus::Staged,
+                (_, 'D') => GitStatus::Deleted,
+                (_, 'R') => GitStatus::Renamed,
+                (_, 'M') => GitStatus::Modified,
+                (_, 'A') => GitStatus::Added,
                 _ => GitStatus::Modified,
             };
 
@@ -2164,6 +2188,7 @@ Quick Actions & Jumps:
         let theme = &editor.theme;
         let cfg = &editor.config().explorer;
         let use_icons = cfg.icons;
+        let syn_loader = editor.syn_loader.load();
 
         let active_doc_path = editor
             .tree
@@ -2286,10 +2311,12 @@ Quick Actions & Jumps:
                 .flatten();
 
             if let Some(st) = git_st {
-                let x = area.right().saturating_sub(2);
+                let badge = st.badge(use_icons);
+                let badge_w = badge.width().max(1) as u16;
+                let x = area.right().saturating_sub(badge_w + 1);
                 if x > area.x + 4 {
-                    surface.set_stringn(x, y, st.badge(), 1, patch_bg(st.style(theme)));
-                    right_used += 2;
+                    surface.set_stringn(x, y, badge, badge_w as usize, patch_bg(st.style(theme)));
+                    right_used += badge_w + 1;
                 }
             }
             if let Some(sev) = diag_sev {
@@ -2304,7 +2331,7 @@ Quick Actions & Jumps:
             let max_x = area.right().saturating_sub(right_used + 1);
             let mut x = area.x + 1;
 
-            // Tree connectors (omitted for root row and flat fuzzy search results)
+            // Tree connectors matching `snacks.nvim` (`│ `, `├╴`, `└╴`)
             if !entry.is_root && !is_filtered {
                 for &has_next in &entry.ancestor_has_next {
                     if x + 2 >= max_x {
@@ -2315,7 +2342,7 @@ Quick Actions & Jumps:
                     x += 2;
                 }
                 if x + 2 < max_x {
-                    let branch = if entry.is_last_sibling { "└─" } else { "├─" };
+                    let branch = if entry.is_last_sibling { "└╴" } else { "├╴" };
                     surface.set_stringn(x, y, branch, 2, patch_bg(tree_line_style));
                     x += 2;
                 }
@@ -2323,11 +2350,12 @@ Quick Actions & Jumps:
                 x += 1;
             }
 
-            // Icon
-            let (icon, icon_style) = entry_icon(entry, use_icons, dir_style, theme);
+            // Icon (LazyVim `mini.icons` + `snacks.nvim`)
+            let (icon, icon_style) =
+                entry_icon(entry, cfg, dir_style, theme, Some(&syn_loader));
             let icon_w = icon.width() as u16;
             if x + icon_w < max_x {
-                surface.set_stringn(x, y, icon, icon_w as usize, patch_bg(icon_style));
+                surface.set_stringn(x, y, &icon, icon_w as usize, patch_bg(icon_style));
                 x += icon_w;
             }
 
@@ -2431,18 +2459,43 @@ Quick Actions & Jumps:
                 );
             }
             ExplorerPreview::Directory(items) => {
+                let cfg = &editor.config().explorer;
+                let syn_loader = editor.syn_loader.load();
                 let dir_style = theme
                     .try_get("ui.text.directory")
                     .unwrap_or_else(|| Style::default().fg(Color::LightBlue));
                 let file_style = theme.get("ui.text");
-                for (i, (name, is_dir)) in items.iter().take(inner.height as usize).enumerate() {
+                for (i, (item_path, name, is_dir)) in
+                    items.iter().take(inner.height as usize).enumerate()
+                {
+                    let row_y = inner.y + i as u16;
+                    let mut x = inner.x;
+                    if cfg.icons {
+                        let (icon, icon_st) = preview_item_icon(
+                            item_path,
+                            name,
+                            *is_dir,
+                            cfg,
+                            dir_style,
+                            theme,
+                            Some(&syn_loader),
+                        );
+                        let icon_w = icon.width() as u16;
+                        if x + icon_w < inner.right() {
+                            surface.set_stringn(x, row_y, &icon, icon_w as usize, icon_st);
+                            x += icon_w;
+                        }
+                    }
                     let st = if *is_dir { dir_style } else { file_style };
                     let label = if *is_dir {
                         format!("{name}/")
                     } else {
                         name.clone()
                     };
-                    surface.set_stringn(inner.x, inner.y + i as u16, &label, inner.width as usize, st);
+                    let avail = inner.right().saturating_sub(x) as usize;
+                    if avail > 0 {
+                        surface.set_stringn(x, row_y, &label, avail, st);
+                    }
                 }
             }
             ExplorerPreview::Binary => {
@@ -2538,83 +2591,82 @@ fn diagnostic_badge(sev: Severity, theme: &Theme, icons: bool) -> (&'static str,
     }
 }
 
-fn entry_icon(
+fn entry_icon<'a>(
     entry: &ExplorerEntry,
-    use_icons: bool,
+    cfg: &'a SnacksExplorerConfig,
     dir_style: Style,
     theme: &Theme,
-) -> (&'static str, Style) {
-    if !use_icons {
+    syn_loader: Option<&SyntaxLoader>,
+) -> (Cow<'a, str>, Style) {
+    if !cfg.icons {
         return if entry.is_dir {
-            (if entry.is_expanded { "▾ " } else { "▸ " }, dir_style)
+            (
+                Cow::Borrowed(if entry.is_expanded { "▾ " } else { "▸ " }),
+                dir_style,
+            )
         } else {
-            ("  ", theme.get("ui.text"))
+            (Cow::Borrowed("  "), theme.get("ui.text"))
         };
     }
 
     if entry.is_dir {
-        let icon = if entry.is_expanded { " " } else { " " };
-        return (icon, dir_style);
+        if entry.is_expanded {
+            if let Some(custom) = cfg.dir_open_icon.as_deref().or(cfg.dir_icon.as_deref()) {
+                return (icons::align_icon(custom), dir_style);
+            }
+        } else if let Some(custom) = cfg.dir_icon.as_deref() {
+            return (icons::align_icon(custom), dir_style);
+        }
+
+        let dir_name = entry
+            .path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or(&entry.name);
+        let ic = icons::directory_icon(dir_name, entry.is_expanded);
+        return (icons::align_icon(ic.glyph), ic.color.style(theme));
     }
 
-    let name_lower = entry.name.to_lowercase();
-    let ext = entry
-        .path
-        .extension()
-        .and_then(|e| e.to_str())
-        .map(str::to_lowercase);
+    let ic = icons::file_icon(&entry.path, &entry.name, syn_loader);
+    (icons::align_icon(ic.glyph), ic.color.style(theme))
+}
 
-    let (glyph, color) = match name_lower.as_str() {
-        "cargo.toml" | "cargo.lock" => (" ", Color::LightRed),
-        "dockerfile" => (" ", Color::LightBlue),
-        "makefile" | "cmakelists.txt" => (" ", Color::Yellow),
-        ".gitignore" | ".gitmodules" | ".gitattributes" => (" ", Color::Red),
-        "license" | "license.md" | "license.txt" => (" ", Color::Yellow),
-        "readme" | "readme.md" => (" ", Color::LightCyan),
-        _ => match ext.as_deref() {
-            Some("rs") => (" ", Color::LightRed),
-            Some("toml") => (" ", Color::Yellow),
-            Some("lua") => (" ", Color::Blue),
-            Some("py") => (" ", Color::Yellow),
-            Some("js" | "mjs" | "cjs") => (" ", Color::Yellow),
-            Some("ts" | "mts" | "cts") => (" ", Color::LightBlue),
-            Some("jsx" | "tsx") => (" ", Color::Cyan),
-            Some("json" | "jsonc") => (" ", Color::Yellow),
-            Some("md" | "markdown") => (" ", Color::LightBlue),
-            Some("sh" | "bash" | "zsh" | "fish") => (" ", Color::Green),
-            Some("c") => (" ", Color::LightBlue),
-            Some("h" | "hpp") => (" ", Color::Magenta),
-            Some("cpp" | "cc" | "cxx") => (" ", Color::LightBlue),
-            Some("go") => (" ", Color::Cyan),
-            Some("html" | "htm") => (" ", Color::LightRed),
-            Some("css" | "scss" | "sass") => (" ", Color::Blue),
-            Some("yaml" | "yml") => (" ", Color::Magenta),
-            Some("xml" | "svg") => ("󰗀 ", Color::Yellow),
-            Some("nix") => (" ", Color::LightBlue),
-            Some("zig") => (" ", Color::Yellow),
-            Some("java") => (" ", Color::Red),
-            Some("rb") => (" ", Color::Red),
-            Some("lock") => (" ", Color::Gray),
-            Some("png" | "jpg" | "jpeg" | "gif" | "webp" | "ico") => (" ", Color::Magenta),
-            _ => (" ", Color::Gray),
-        },
-    };
-
-    (glyph, Style::default().fg(color))
+fn preview_item_icon<'a>(
+    path: &Path,
+    name: &str,
+    is_dir: bool,
+    cfg: &'a SnacksExplorerConfig,
+    dir_style: Style,
+    theme: &Theme,
+    syn_loader: Option<&SyntaxLoader>,
+) -> (Cow<'a, str>, Style) {
+    if is_dir {
+        if let Some(custom) = cfg.dir_icon.as_deref() {
+            return (icons::align_icon(custom), dir_style);
+        }
+        let ic = icons::directory_icon(name, false);
+        return (icons::align_icon(ic.glyph), ic.color.style(theme));
+    }
+    let ic = icons::file_icon(path, name, syn_loader);
+    (icons::align_icon(ic.glyph), ic.color.style(theme))
 }
 
 fn load_preview(path: &Path, editor: &Editor) -> ExplorerPreview {
     if path.is_dir() {
         match fs::read_dir(path) {
             Ok(rd) => {
-                let mut items: Vec<(String, bool)> = rd
+                let mut items: Vec<(PathBuf, String, bool)> = rd
                     .flatten()
                     .map(|e| {
                         let is_dir = e.file_type().is_ok_and(|ft| ft.is_dir());
-                        (e.file_name().to_string_lossy().into_owned(), is_dir)
+                        (
+                            e.path(),
+                            e.file_name().to_string_lossy().into_owned(),
+                            is_dir,
+                        )
                     })
                     .collect();
-                items.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+                items.sort_by(|a, b| b.2.cmp(&a.2).then_with(|| a.1.cmp(&b.1)));
                 ExplorerPreview::Directory(items)
             }
             Err(err) => ExplorerPreview::Error(format!("Cannot read dir: {err}")),
@@ -2994,5 +3046,117 @@ mod tests {
 
         assert_eq!(surface[(0, 0)].fg, Color::Rgb(0xcd, 0xd6, 0xf4));
         assert_eq!(surface[(0, 0)].bg, Color::Rgb(0x1e, 0x1e, 0x2e));
+    }
+
+    #[test]
+    fn explorer_uses_mini_icons_and_custom_dir_icon_override() {
+        let theme = theme_from_toml(
+            r##"
+            "ui.text" = "text"
+            "ui.text.directory" = "lavender"
+            "constructor" = "sapphire"
+            "constant" = "peach"
+            "keyword" = "mauve"
+            "string" = "green"
+
+            [palette]
+            text = "#cdd6f4"
+            lavender = "#b4befe"
+            sapphire = "#74c7ec"
+            peach = "#fab387"
+            mauve = "#cba6f7"
+            green = "#a6e3a1"
+            "##,
+        );
+        let dir_style = theme.get("ui.text.directory");
+        let cfg = SnacksExplorerConfig::default();
+
+        let make_entry = |name: &str, is_dir: bool, is_expanded: bool| ExplorerEntry {
+            path: PathBuf::from(name),
+            name: name.to_string(),
+            is_dir,
+            is_symlink: false,
+            is_root: false,
+            is_expanded,
+            is_ignored: false,
+            depth: 0,
+            ancestor_has_next: Vec::new(),
+            is_last_sibling: true,
+        };
+
+        // Rust file uses mini.icons glyph & themed orange (peach)
+        let (rs_glyph, rs_style) =
+            entry_icon(&make_entry("main.rs", false, false), &cfg, dir_style, &theme, None);
+        assert_eq!(rs_glyph.as_ref(), "󱘗 ");
+        assert_eq!(rs_style.fg, Some(Color::Rgb(0xfa, 0xb3, 0x87)));
+
+        // Special directory `src` uses mini.icons purple closed and snacks open folder
+        let (src_closed, src_style) =
+            entry_icon(&make_entry("src", true, false), &cfg, dir_style, &theme, None);
+        assert_eq!(src_closed.as_ref(), "󰴉 ");
+        assert_eq!(src_style.fg, Some(Color::Rgb(0xcb, 0xa6, 0xf7)));
+
+        let (src_open, src_open_style) =
+            entry_icon(&make_entry("src", true, true), &cfg, dir_style, &theme, None);
+        assert_eq!(src_open.as_ref(), "󰝰 ");
+        assert_eq!(src_open_style.fg, Some(Color::Rgb(0xcb, 0xa6, 0xf7)));
+
+        // Custom `dir_icon` override (e.g. Yazi-style ``) applies uniformly with `dir_style`
+        let custom_cfg = SnacksExplorerConfig {
+            dir_icon: Some("".to_string()),
+            ..Default::default()
+        };
+        let (custom_closed, custom_style) =
+            entry_icon(&make_entry("src", true, false), &custom_cfg, dir_style, &theme, None);
+        assert_eq!(custom_closed.as_ref(), " ");
+        assert_eq!(custom_style, dir_style);
+        let (custom_open, _) =
+            entry_icon(&make_entry("src", true, true), &custom_cfg, dir_style, &theme, None);
+        assert_eq!(custom_open.as_ref(), " ");
+
+        // Explicit `dir_open_icon` overrides only open state
+        let split_cfg = SnacksExplorerConfig {
+            dir_icon: Some("".to_string()),
+            dir_open_icon: Some("".to_string()),
+            ..Default::default()
+        };
+        assert_eq!(
+            entry_icon(&make_entry("src", true, false), &split_cfg, dir_style, &theme, None)
+                .0
+                .as_ref(),
+            " "
+        );
+        assert_eq!(
+            entry_icon(&make_entry("src", true, true), &split_cfg, dir_style, &theme, None)
+                .0
+                .as_ref(),
+            " "
+        );
+
+        // `icons = false` uses plain arrows
+        let no_icons_cfg = SnacksExplorerConfig {
+            icons: false,
+            ..Default::default()
+        };
+        assert_eq!(
+            entry_icon(&make_entry("src", true, false), &no_icons_cfg, dir_style, &theme, None)
+                .0
+                .as_ref(),
+            "▸ "
+        );
+        assert_eq!(
+            entry_icon(&make_entry("main.rs", false, false), &no_icons_cfg, dir_style, &theme, None)
+                .0
+                .as_ref(),
+            "  "
+        );
+
+        // Git badges switch cleanly between Snacks icons and ASCII
+        assert_eq!(GitStatus::Modified.badge(true), "○");
+        assert_eq!(GitStatus::Staged.badge(true), "●");
+        assert_eq!(GitStatus::Added.badge(true), "");
+        assert_eq!(GitStatus::Deleted.badge(true), "");
+        assert_eq!(GitStatus::Modified.badge(false), "M");
+        assert_eq!(GitStatus::Staged.badge(false), "S");
     }
 }

@@ -928,3 +928,72 @@ async fn vim_shift_h_and_shift_l_switch_buffers_left_and_right() -> anyhow::Resu
 
     Ok(())
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn explorer_renders_lazyvim_mini_icons_and_snacks_tree() -> anyhow::Result<()> {
+    let tmp = TempDir::new()?;
+    let root = tmp.path().canonicalize()?;
+    fs::create_dir(root.join("src"))?;
+    fs::create_dir(root.join("docs"))?;
+    fs::write(root.join("App.svelte"), "<script></script>\n")?;
+    fs::write(root.join("Program.cs"), "class Program {}\n")?;
+    fs::write(root.join("init.lua"), "return {}\n")?;
+    fs::write(root.join("main.rs"), "fn main() {}\n")?;
+    fs::write(root.join("package.json"), "{}\n")?;
+    fs::write(root.join("README.md"), "# hi\n")?;
+    fs::write(root.join("unknown_plain"), "plain\n")?;
+
+    let mut app = app_for_dir(&root, vim_test_config())?;
+    test_key_sequence(&mut app, Some("j"), None, false).await?;
+
+    let buf = app.rendered_buffer();
+    let rendered: String = (buf.area.top()..buf.area.bottom())
+        .map(|y| {
+            (buf.area.left()..buf.area.right())
+                .map(|x| buf[(x, y)].symbol.as_str())
+                .collect::<String>()
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+
+    // Verify Snacks tree connectors & LazyVim `mini.icons` glyphs appear in rendered sidebar
+    for expected in [
+        "├╴",
+        "└╴",
+        "󱂷 docs",
+        "󰴉 src",
+        " App.svelte",
+        "󰌛 Program.cs",
+        " init.lua",
+        "󱘗 main.rs",
+        " package.json",
+        " README.md",
+        "󰈔 unknown_plain",
+    ] {
+        assert!(
+            rendered.contains(expected),
+            "expected rendered explorer to contain {expected:?}, got:\n{rendered}"
+        );
+    }
+
+    // Verify optional custom `dir_icon` override renders cleanly for directories while keeping file icons
+    let mut custom_cfg = vim_test_config();
+    custom_cfg.editor.explorer.dir_icon = Some("".to_string());
+    let mut app2 = app_for_dir(&root, custom_cfg)?;
+    test_key_sequence(&mut app2, Some("j"), None, false).await?;
+    let buf2 = app2.rendered_buffer();
+    let rendered2: String = (buf2.area.top()..buf2.area.bottom())
+        .map(|y| {
+            (buf2.area.left()..buf2.area.right())
+                .map(|x| buf2[(x, y)].symbol.as_str())
+                .collect::<String>()
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(
+        rendered2.contains(" src") && rendered2.contains(" docs") && rendered2.contains("󱘗 main.rs"),
+        "expected custom dir_icon override with mini.icons files, got:\n{rendered2}"
+    );
+
+    Ok(())
+}

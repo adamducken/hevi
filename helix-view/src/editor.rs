@@ -299,8 +299,14 @@ pub struct SnacksExplorerConfig {
     pub auto_close: bool,
     /// Keep the currently focused buffer's file revealed in the explorer. Defaults to `true`.
     pub follow_file: bool,
-    /// Display Nerd Font file/folder icons. Defaults to `true`.
+    /// Display Nerd Font file/folder icons (LazyVim `mini.icons` + `snacks.nvim` pack). Defaults to `true`.
     pub icons: bool,
+    /// Optional custom icon glyph for closed directories (e.g. `""`).
+    /// When unset, uses `mini.icons` per-directory icons (`󰉋` by default).
+    pub dir_icon: Option<String>,
+    /// Optional custom icon glyph for open/expanded directories.
+    /// Defaults to `dir-icon` if set, otherwise `snacks.nvim`'s `"󰝰"`.
+    pub dir_open_icon: Option<String>,
 }
 
 impl Default for SnacksExplorerConfig {
@@ -317,6 +323,8 @@ impl Default for SnacksExplorerConfig {
             auto_close: false,
             follow_file: true,
             icons: true,
+            dir_icon: None,
+            dir_open_icon: None,
         }
     }
 }
