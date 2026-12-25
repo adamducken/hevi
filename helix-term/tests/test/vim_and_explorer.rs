@@ -997,3 +997,198 @@ async fn explorer_renders_lazyvim_mini_icons_and_snacks_tree() -> anyhow::Result
 
     Ok(())
 }
+
+#[cfg(target_os = "linux")]
+async fn send_keys_keep_open(app: &mut Application, keys: &str) -> anyhow::Result<()> {
+    let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+    let mut rx_stream = tokio_stream::wrappers::UnboundedReceiverStream::new(rx);
+    for key_event in helix_view::input::parse_macro(keys)? {
+        let key = termina::event::Event::Key(termina::event::KeyEvent::from(key_event));
+        tx.send(Ok(key))?;
+    }
+    assert!(
+        app.event_loop_until_idle(&mut rx_stream).await,
+        "application exited unexpectedly while processing {keys:?}"
+    );
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+async fn wait_until_app(app: &mut Application, pred: impl Fn(&Application) -> bool) -> bool {
+    let mut pending_input = futures_util::stream::pending();
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(3);
+    loop {
+        if pred(app) {
+            return true;
+        }
+        if tokio::time::Instant::now() >= deadline {
+            return false;
+        }
+        let _ = tokio::time::timeout(
+            std::time::Duration::from_millis(150),
+            app.event_loop_until_idle(&mut pending_input),
+        )
+        .await;
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread")]
+async fn explorer_live_watches_external_touch_rm_mv_and_expanded_subdirs() -> anyhow::Result<()> {
+    let tmp = TempDir::new()?;
+    let root = tmp.path().canonicalize()?;
+    let sub = root.join("src");
+    fs::create_dir(&sub)?;
+    fs::write(root.join("alpha.rs"), "fn alpha() {}\n")?;
+    fs::write(root.join("beta.rs"), "fn beta() {}\n")?;
+    fs::write(sub.join("lib.rs"), "pub fn lib() {}\n")?;
+
+    let mut cfg = vim_test_config();
+    cfg.editor.explorer.watch = true;
+    cfg.editor.explorer.git_status = false;
+
+    let mut app = app_for_dir(&root, cfg)?;
+
+    let render_text = |app: &Application| -> String {
+        let buf = app.rendered_buffer();
+        (buf.area.top()..buf.area.bottom())
+            .map(|y| {
+                (buf.area.left()..buf.area.right())
+                    .map(|x| buf[(x, y)].symbol.as_str())
+                    .collect::<String>()
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+
+    // Expand `src` (row 1) then move cursor onto `alpha.rs` (row 3: root, src, lib.rs, alpha.rs)
+    send_keys_keep_open(&mut app, "ljj").await?;
+    assert!(render_text(&app).contains("lib.rs"));
+    assert!(render_text(&app).contains("beta.rs"));
+
+    // 1. External `touch` in root + inside expanded `src/`
+    fs::write(root.join("touched.rs"), "fn touched() {}\n")?;
+    fs::write(sub.join("mod.rs"), "pub mod inner;\n")?;
+    assert!(
+        wait_until_app(&mut app, |a| {
+            let s = render_text(a);
+            s.contains("touched.rs") && s.contains("mod.rs")
+        })
+        .await,
+        "explorer should live-update on external file creation in root & expanded dir; got:\n{}",
+        render_text(&app)
+    );
+    // Cursor should remain anchored on `alpha.rs` after the live refresh!
+    let cur_name = app
+        .compositor_mut()
+        .find::<EditorView>()
+        .unwrap()
+        .explorer
+        .current_entry()
+        .map(|e| e.name.clone());
+    assert_eq!(cur_name.as_deref(), Some("alpha.rs"));
+
+    // 2. External `rm` and `mv`
+    fs::remove_file(root.join("beta.rs"))?;
+    fs::rename(root.join("touched.rs"), root.join("renamed.rs"))?;
+    assert!(
+        wait_until_app(&mut app, |a| {
+            let s = render_text(a);
+            !s.contains("beta.rs") && !s.contains("touched.rs") && s.contains("renamed.rs")
+        })
+        .await,
+        "explorer should live-update on external rm and mv; got:\n{}",
+        render_text(&app)
+    );
+
+    let _ = app.close().await;
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread")]
+async fn explorer_live_watches_external_git_add_and_commit() -> anyhow::Result<()> {
+    let tmp = TempDir::new()?;
+    let root = tmp.path().canonicalize()?;
+    let _ = Command::new("git").arg("init").current_dir(&root).output();
+    let _ = Command::new("git")
+        .args(["config", "user.email", "test@hevi.local"])
+        .current_dir(&root)
+        .output();
+    let _ = Command::new("git")
+        .args(["config", "user.name", "Hevi Test"])
+        .current_dir(&root)
+        .output();
+    fs::write(root.join("tracked.rs"), "fn v1() {}\n")?;
+    let _ = Command::new("git")
+        .args(["add", "tracked.rs"])
+        .current_dir(&root)
+        .output();
+    let _ = Command::new("git")
+        .args(["commit", "-m", "init"])
+        .current_dir(&root)
+        .output();
+
+    let mut cfg = vim_test_config();
+    cfg.editor.explorer.watch = true;
+    cfg.editor.explorer.git_status = true;
+    let mut app = app_for_dir(&root, cfg)?;
+
+    let render_text = |app: &Application| -> String {
+        let buf = app.rendered_buffer();
+        (buf.area.top()..buf.area.bottom())
+            .map(|y| {
+                (buf.area.left()..buf.area.right())
+                    .map(|x| buf[(x, y)].symbol.as_str())
+                    .collect::<String>()
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+
+    // Initial render: clean working tree, no modified/staged badge on `tracked.rs`
+    send_keys_keep_open(&mut app, "j").await?;
+    assert!(!render_text(&app).contains('○'));
+    assert!(!render_text(&app).contains('●'));
+
+    // 1. External edit -> `○` (Modified) badge appears live
+    fs::write(root.join("tracked.rs"), "fn v2() {}\n")?;
+    assert!(
+        wait_until_app(&mut app, |a| render_text(a).contains('○')).await,
+        "expected live Modified badge after external edit; got:\n{}",
+        render_text(&app)
+    );
+
+    // 2. External `git add` -> `●` (Staged) badge replaces `○` live
+    let _ = Command::new("git")
+        .args(["add", "tracked.rs"])
+        .current_dir(&root)
+        .output();
+    assert!(
+        wait_until_app(&mut app, |a| {
+            let s = render_text(a);
+            s.contains('●') && !s.contains('○')
+        })
+        .await,
+        "expected live Staged badge after external git add; got:\n{}",
+        render_text(&app)
+    );
+
+    // 3. External `git commit` -> clean working tree (badges clear live!)
+    let _ = Command::new("git")
+        .args(["commit", "-m", "v2"])
+        .current_dir(&root)
+        .output();
+    assert!(
+        wait_until_app(&mut app, |a| {
+            let s = render_text(a);
+            !s.contains('●') && !s.contains('○')
+        })
+        .await,
+        "expected badges to clear after external git commit; got:\n{}",
+        render_text(&app)
+    );
+
+    let _ = app.close().await;
+    Ok(())
+}

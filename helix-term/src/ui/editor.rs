@@ -1844,6 +1844,7 @@ impl Component for EditorView {
             Event::IdleTimeout => self.handle_idle_timeout(&mut cx),
             Event::FocusGained => {
                 self.terminal_focused = true;
+                self.explorer.on_focus_gained(context.editor);
                 EventResult::Consumed(None)
             }
             Event::FocusLost => {

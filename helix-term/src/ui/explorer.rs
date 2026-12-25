@@ -51,6 +51,7 @@ use crate::{
     ui::{
         self,
         document::render_document,
+        explorer_watch::{self, ExplorerWatcher, WatchBatch, WatchSpec},
         icons,
         text_decorations::DecorationManager,
         EditorView, Popup, Prompt, PromptEvent, Text,
@@ -218,6 +219,8 @@ pub struct SnacksExplorer {
     last_input_area: Rect,
     /// Whether the explorer needs its tree/git state initialized from config.
     initialized: bool,
+    /// Low-overhead OS-native filesystem watcher for open directories and `.git` metadata.
+    watcher: ExplorerWatcher,
 }
 
 impl Default for SnacksExplorer {
@@ -255,6 +258,7 @@ impl SnacksExplorer {
             last_list_area: Rect::default(),
             last_input_area: Rect::default(),
             initialized: false,
+            watcher: ExplorerWatcher::new(),
         }
     }
 
@@ -312,6 +316,7 @@ impl SnacksExplorer {
         self.visual_anchor = None;
         self.pending = None;
         self.show_preview = false;
+        self.watcher.clear();
     }
 
     /// Reveal a file path in the tree, expanding ancestor directories as needed.
@@ -431,84 +436,142 @@ impl SnacksExplorer {
     }
 
     fn refresh_git_status(&mut self) {
-        self.git_statuses.clear();
-        self.git_ignored.clear();
+        let (statuses, ignored) = compute_git_status(&self.root);
+        self.git_statuses = statuses;
+        self.git_ignored = ignored;
+    }
 
-        // Find git repository top-level directory
-        let top_out = Command::new("git")
-            .arg("-C")
-            .arg(&self.root)
-            .args(["rev-parse", "--show-toplevel"])
-            .output();
-        let Ok(top_out) = top_out else { return };
-        if !top_out.status.success() {
-            return;
-        }
-        let git_root = PathBuf::from(String::from_utf8_lossy(&top_out.stdout).trim());
-        let git_root = canonicalize(git_root);
-
-        let status_out = Command::new("git")
-            .arg("-C")
-            .arg(&git_root)
-            .args(["status", "--porcelain=v1", "-z", "-uall", "--ignored=matching"])
-            .output();
-        let Ok(status_out) = status_out else { return };
-        if !status_out.status.success() {
+    /// Synchronize the OS filesystem watcher with the currently visible expanded directories
+    /// and `.git` metadata directory (zero watches when closed or disabled).
+    fn sync_watcher(&mut self, editor: &Editor) {
+        let cfg = &editor.config().explorer;
+        if !self.open || !cfg.watch {
+            self.watcher.clear();
             return;
         }
 
-        let bytes = status_out.stdout;
-        let mut parts = bytes.split(|&b| b == 0).peekable();
-        while let Some(rec) = parts.next() {
-            if rec.len() < 4 {
-                continue;
-            }
-            let x = rec[0] as char;
-            let y = rec[1] as char;
-            let rel_str = String::from_utf8_lossy(&rec[3..]);
-            // For rename/copy entries (`R`/`C`), git outputs an extra NUL-terminated source path
-            if matches!(x, 'R' | 'C') {
-                let _ = parts.next();
-            }
-
-            let abs_path = git_root.join(rel_str.trim_end_matches('/'));
-
-            let st = match (x, y) {
-                ('!', '!') => {
-                    self.git_ignored.insert(abs_path.clone());
-                    GitStatus::Ignored
+        let mut tree_dirs = HashSet::new();
+        if self.root.is_dir() {
+            tree_dirs.insert(self.root.clone());
+        }
+        if self.filter_query.trim().is_empty() {
+            for entry in &self.entries {
+                if entry.is_dir && entry.is_expanded {
+                    tree_dirs.insert(entry.path.clone());
                 }
-                ('?', '?') => GitStatus::Untracked,
-                ('U', _) | (_, 'U') | ('A', 'A') | ('D', 'D') => GitStatus::Conflict,
-                ('M' | 'A' | 'D' | 'R' | 'C', ' ') => GitStatus::Staged,
-                (_, 'D') => GitStatus::Deleted,
-                (_, 'R') => GitStatus::Renamed,
-                (_, 'M') => GitStatus::Modified,
-                (_, 'A') => GitStatus::Added,
-                _ => GitStatus::Modified,
-            };
-
-            if st == GitStatus::Ignored {
-                continue;
             }
-
-            // Record status on the file and bubble highest-priority status up to parent dirs
-            self.git_statuses
-                .entry(abs_path.clone())
-                .and_modify(|cur| *cur = (*cur).max(st))
-                .or_insert(st);
-
-            let mut parent = abs_path.parent();
-            while let Some(dir) = parent {
-                self.git_statuses
-                    .entry(dir.to_path_buf())
-                    .and_modify(|cur| *cur = (*cur).max(st))
-                    .or_insert(st);
-                if dir == self.root || dir == git_root {
-                    break;
+        } else {
+            for dir in &self.expanded {
+                if dir.is_dir() && self.is_dir_ancestor_chain_expanded(dir) {
+                    tree_dirs.insert(dir.clone());
                 }
-                parent = dir.parent();
             }
+        }
+
+        let git_dir = if cfg.git_status {
+            explorer_watch::find_git_dir(&self.root)
+        } else {
+            None
+        };
+
+        self.watcher.sync(WatchSpec {
+            root: Some(self.root.clone()),
+            tree_dirs,
+            git_dir,
+            git_status: cfg.git_status,
+            watch_file_writes: cfg.git_status || self.show_preview,
+            show_hidden: self.show_hidden,
+        });
+    }
+
+    fn is_dir_ancestor_chain_expanded(&self, dir: &Path) -> bool {
+        if dir == self.root {
+            return true;
+        }
+        if !dir.starts_with(&self.root) {
+            return false;
+        }
+        let mut cur = dir.parent();
+        while let Some(parent) = cur {
+            if parent == self.root {
+                return true;
+            }
+            if !self.expanded.contains(parent) {
+                return false;
+            }
+            cur = parent.parent();
+        }
+        false
+    }
+
+    /// Apply a debounced filesystem watch batch delivered from the background watcher thread.
+    pub(crate) fn apply_watch_batch(&mut self, editor: &Editor, batch: WatchBatch) {
+        if !self.open || self.root != batch.root {
+            return;
+        }
+
+        let prev_path = self.current_entry().map(|e| e.path.clone());
+        let cfg = &editor.config().explorer;
+
+        // Prune any directories/selections that were externally deleted or moved away.
+        self.expanded.retain(|p| p.is_dir());
+        self.selected.retain(|p| p.exists());
+
+        let mut git_ignored_changed = false;
+        if cfg.git_status {
+            if let Some((statuses, ignored)) = batch.git_update {
+                if ignored != self.git_ignored {
+                    git_ignored_changed = true;
+                }
+                self.git_statuses = statuses;
+                self.git_ignored = ignored;
+            }
+        } else {
+            self.git_statuses.clear();
+            self.git_ignored.clear();
+        }
+
+        if cfg.diagnostics {
+            self.refresh_diagnostics(editor);
+        }
+
+        if batch.tree_dirty || git_ignored_changed {
+            self.rebuild_entries(editor);
+            if let Some(prev) = prev_path {
+                if let Some(idx) = self.entries.iter().position(|e| e.path == prev) {
+                    self.cursor = idx;
+                }
+            }
+            if !self.entries.is_empty() {
+                self.cursor = self.cursor.min(self.entries.len() - 1);
+            } else {
+                self.cursor = 0;
+            }
+            if let Some((ref preview_path, _)) = self.preview_cache {
+                if !preview_path.exists()
+                    || preview_path.is_dir()
+                    || batch.written_paths.iter().any(|p| p == preview_path)
+                {
+                    self.preview_cache = None;
+                }
+            }
+            self.ensure_cursor_visible();
+        } else {
+            if let Some((ref preview_path, _)) = self.preview_cache {
+                if batch.written_paths.iter().any(|p| p == preview_path) {
+                    self.preview_cache = None;
+                }
+            }
+            self.sync_watcher(editor);
+        }
+    }
+
+    /// Trigger an off-UI-thread refresh when the terminal regains focus (helps on non-Linux
+    /// platforms and remote mounts like NFS/SSHFS where `inotify` cannot see remote edits).
+    pub fn on_focus_gained(&mut self, editor: &Editor) {
+        let cfg = &editor.config().explorer;
+        if self.open && cfg.watch {
+            explorer_watch::spawn_background_refresh(self.root.clone(), cfg.git_status);
         }
     }
 
@@ -565,7 +628,7 @@ impl SnacksExplorer {
     }
 
     /// Rebuild `self.entries` from filesystem (either tree view or live fuzzy-filtered view).
-    fn rebuild_entries(&mut self, _editor: &Editor) {
+    fn rebuild_entries(&mut self, editor: &Editor) {
         self.entries.clear();
 
         if self.filter_query.trim().is_empty() {
@@ -662,6 +725,8 @@ impl SnacksExplorer {
                 });
             }
         }
+
+        self.sync_watcher(editor);
     }
 
     fn is_path_ignored(&self, path: &Path) -> bool {
@@ -1226,6 +1291,7 @@ impl SnacksExplorer {
             (KeyCode::Char('P'), _) => {
                 self.show_preview = !self.show_preview;
                 self.preview_cache = None;
+                self.sync_watcher(cx.editor);
             }
             // `]` / `[`: Next/previous git change or diagnostic
             (KeyCode::Char(']'), _) => {
@@ -2051,6 +2117,13 @@ Quick Actions & Jumps:
 
         // Refresh diagnostics dynamically (fast O(diags)) so badges stay live
         self.refresh_diagnostics(cx.editor);
+        let explorer_cfg = &cx.editor.config().explorer;
+        if self
+            .watcher
+            .needs_config_resync(explorer_cfg.watch, explorer_cfg.git_status)
+        {
+            self.sync_watcher(cx.editor);
+        }
 
         let theme = &cx.editor.theme;
         let bg_style = theme.get("ui.background");
@@ -2549,8 +2622,96 @@ Quick Actions & Jumps:
 }
 
 // ============================================================================
-// Helper Functions (Icons, Preview, Trash, Recursive Copy, Terminal)
+// Helper Functions (Git Status, Icons, Preview, Trash, Recursive Copy, Terminal)
 // ============================================================================
+
+/// Compute git status badges (aggregated up to parent directories) and ignored path set
+/// for `root`. Safe to invoke off the UI thread.
+pub(crate) fn compute_git_status(root: &Path) -> (HashMap<PathBuf, GitStatus>, HashSet<PathBuf>) {
+    let mut git_statuses: HashMap<PathBuf, GitStatus> = HashMap::new();
+    let mut git_ignored: HashSet<PathBuf> = HashSet::new();
+
+    let top_out = Command::new("git")
+        .arg("-C")
+        .arg(root)
+        .args(["rev-parse", "--show-toplevel"])
+        .output();
+    let Ok(top_out) = top_out else {
+        return (git_statuses, git_ignored);
+    };
+    if !top_out.status.success() {
+        return (git_statuses, git_ignored);
+    }
+    let git_root = PathBuf::from(String::from_utf8_lossy(&top_out.stdout).trim());
+    let git_root = canonicalize(git_root);
+
+    let status_out = Command::new("git")
+        .arg("-C")
+        .arg(&git_root)
+        .args(["status", "--porcelain=v1", "-z", "-uall", "--ignored=matching"])
+        .output();
+    let Ok(status_out) = status_out else {
+        return (git_statuses, git_ignored);
+    };
+    if !status_out.status.success() {
+        return (git_statuses, git_ignored);
+    }
+
+    let bytes = status_out.stdout;
+    let mut parts = bytes.split(|&b| b == 0).peekable();
+    while let Some(rec) = parts.next() {
+        if rec.len() < 4 {
+            continue;
+        }
+        let x = rec[0] as char;
+        let y = rec[1] as char;
+        let rel_str = String::from_utf8_lossy(&rec[3..]);
+        // For rename/copy entries (`R`/`C`), git outputs an extra NUL-terminated source path
+        if matches!(x, 'R' | 'C') {
+            let _ = parts.next();
+        }
+
+        let abs_path = git_root.join(rel_str.trim_end_matches('/'));
+
+        let st = match (x, y) {
+            ('!', '!') => {
+                git_ignored.insert(abs_path.clone());
+                GitStatus::Ignored
+            }
+            ('?', '?') => GitStatus::Untracked,
+            ('U', _) | (_, 'U') | ('A', 'A') | ('D', 'D') => GitStatus::Conflict,
+            ('M' | 'A' | 'D' | 'R' | 'C', ' ') => GitStatus::Staged,
+            (_, 'D') => GitStatus::Deleted,
+            (_, 'R') => GitStatus::Renamed,
+            (_, 'M') => GitStatus::Modified,
+            (_, 'A') => GitStatus::Added,
+            _ => GitStatus::Modified,
+        };
+
+        if st == GitStatus::Ignored {
+            continue;
+        }
+
+        git_statuses
+            .entry(abs_path.clone())
+            .and_modify(|cur| *cur = (*cur).max(st))
+            .or_insert(st);
+
+        let mut parent = abs_path.parent();
+        while let Some(dir) = parent {
+            git_statuses
+                .entry(dir.to_path_buf())
+                .and_modify(|cur| *cur = (*cur).max(st))
+                .or_insert(st);
+            if dir == root || dir == git_root {
+                break;
+            }
+            parent = dir.parent();
+        }
+    }
+
+    (git_statuses, git_ignored)
+}
 
 fn rect_contains(rect: Rect, col: u16, row: u16) -> bool {
     col >= rect.left() && col < rect.right() && row >= rect.top() && row < rect.bottom()

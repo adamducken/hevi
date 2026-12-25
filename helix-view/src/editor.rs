@@ -299,6 +299,10 @@ pub struct SnacksExplorerConfig {
     pub auto_close: bool,
     /// Keep the currently focused buffer's file revealed in the explorer. Defaults to `true`.
     pub follow_file: bool,
+    /// Watch open explorer directories (and `.git` state) via OS filesystem notifications
+    /// so external changes (`rm`, `touch`, `mv`, `git`, etc.) update the tree automatically.
+    /// Defaults to `true`.
+    pub watch: bool,
     /// Display Nerd Font file/folder icons (LazyVim `mini.icons` + `snacks.nvim` pack). Defaults to `true`.
     pub icons: bool,
     /// Optional custom icon glyph for closed directories (e.g. `""`).
@@ -322,6 +326,7 @@ impl Default for SnacksExplorerConfig {
             replace_netrw: true,
             auto_close: false,
             follow_file: true,
+            watch: true,
             icons: true,
             dir_icon: None,
             dir_open_icon: None,
